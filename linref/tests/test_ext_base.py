@@ -1944,6 +1944,60 @@ class TestChainCol(unittest.TestCase):
         # Route A chain 0 still has disjointed segments
         self.assertFalse(all(chains == 0))
 
+    # --- ignore_chain ---
+
+    def test_ignore_chain_excludes_present_chain(self):
+        """ignore_chain should drop chaining from grouping but keep the data."""
+        df = self.df.lr.set_lrs(
+            key_col=['route'], chain_col='chain',
+            beg_col='beg', end_col='end',
+            geom_col='geometry', geom_m_col='geometry_m',
+            closed='left_mod'
+        ).lr.add_chaining()
+        result = df.lr.ignore_chain()
+        self.assertEqual(result.lr.key_col, ['route'])
+        self.assertIsNone(result.lr.lrs.chain_col)
+        self.assertIn('chain', result.columns)
+        # Original DataFrame is unchanged
+        self.assertEqual(df.lr.key_col, ['route', 'chain'])
+
+    def test_ignore_chain_removes_explicit_chain_key(self):
+        """ignore_chain should also drop chain_col if listed in key_col."""
+        df = self.df.copy()
+        df['chain'] = [0, 0, 1, 0]
+        df = df.lr.set_lrs(
+            key_col=['route', 'chain'], chain_col='chain',
+            beg_col='beg', end_col='end',
+            geom_col='geometry', geom_m_col='geometry_m',
+            closed='left_mod'
+        )
+        self.assertEqual(df.lr.ignore_chain().lr.key_col, ['route'])
+
+    def test_ignore_chain_inplace(self):
+        """ignore_chain(inplace=True) should modify the DataFrame's LRS."""
+        df = self.df.lr.set_lrs(
+            key_col=['route'], chain_col='chain',
+            beg_col='beg', end_col='end',
+            geom_col='geometry', geom_m_col='geometry_m',
+            closed='left_mod'
+        ).lr.add_chaining()
+        self.assertIsNone(df.lr.ignore_chain(inplace=True))
+        self.assertEqual(df.lr.key_col, ['route'])
+
+    # --- generate_linear_events with existing chaining ---
+
+    def test_generate_linear_events_regenerates_with_existing_chain(self):
+        """Regenerating measures on chained data should recompute chains
+        across the base route rather than within existing chains."""
+        df = self.df.drop(columns=['beg', 'end', 'geometry_m'])
+        df = df.lr.set_lrs(key_col=['route'], geom_col='geometry')
+        first = df.lr.generate_linear_events()
+        self.assertEqual(first.lr.key_col, ['route', 'chain'])
+        second = first.lr.generate_linear_events(replace=True)
+        cols = ['route', 'chain', 'beg', 'end']
+        pd.testing.assert_frame_equal(second[cols], first[cols])
+        self.assertEqual(second['chain'].tolist(), [0, 0, 1, 0])
+
 
 class TestSetMonotonic(unittest.TestCase):
     """Test LRS_Accessor.set_monotonic method."""
