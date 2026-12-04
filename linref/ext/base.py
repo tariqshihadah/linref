@@ -947,6 +947,41 @@ class LRS_Accessor(object):
         df.lr.lrs = lrs
         return None if inplace else df
 
+    def ignore_chain(self, inplace: bool = False) -> pd.DataFrame | None:
+        """
+        Disable chaining on the DataFrame so that subsequent operations group 
+        events by the base LRS key columns only. The chain column, if present, 
+        is retained in the DataFrame as a regular, non-key data column. This 
+        is a convenience for ``modify_lrs(chain_col=None)`` which also removes 
+        the chain column from the LRS key columns if it is listed there 
+        explicitly.
+
+        To restore chaining on a result, use ``modify_lrs(chain_col=...)`` or 
+        recompute chains with ``add_chaining``.
+
+        Parameters
+        ----------
+        inplace : bool, default False
+            Whether to apply changes to the DataFrame in place.
+
+        Returns
+        -------
+        df : DataFrame
+            A copy of the current DataFrame with chaining disabled, or None if 
+            ``inplace=True``.
+
+        Examples
+        --------
+        >>> dissolved = df.lr.ignore_chain().lr.dissolve()
+        """
+        df = self.df if inplace else self.df.copy()
+        lrs = self.lrs.copy(deep=True)
+        if lrs.chain_col is not None:
+            lrs.remove_key(lrs.chain_col, errors='ignore', inplace=True)
+            lrs.chain_col = None
+        df.lr.lrs = lrs
+        return None if inplace else df
+
     def clear_lrs(self, inplace: bool = False) -> None:
         """
         Clear the LRS object from the DataFrame. Applies a new empty LRS object
@@ -1495,12 +1530,15 @@ class LRS_Accessor(object):
                 "generating linear events."
             )
         
-        # Iterate over groups using base keys (without chain column)
+        # Iterate over groups using base keys only, ignoring both any existing 
+        # chaining on the LRS and the target chain column if it is listed as 
+        # an explicit key, since chains are recomputed here
+        base = self.ignore_chain().lr.remove_key(chain_col, errors='ignore')
         index  = []
         chains = []
         begs   = []
         ends   = []
-        for group, df in self.remove_key(chain_col, errors='ignore').lr.iter_groups():
+        for group, df in base.lr.iter_groups():
             # Get group geometries
             geoms = df[self.geom_col].values
             # Get chain indices
