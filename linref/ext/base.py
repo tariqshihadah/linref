@@ -16,7 +16,7 @@ from linref.events.base import EventsData
 from linref.events.utility import _method_require
 from linref.events import modify, relate, integration
 from linref import geometry
-from linref.errors import LRSConfigurationError, LRSCompatibilityError, GeometryTopologyError, GeometryMeasureError, GeometryScaleWarning
+from linref.errors import LRSConfigurationError, LRSCompatibilityError, GeometryTopologyError, GeometryTopologyWarning, GeometryMeasureError, GeometryScaleWarning
 from linref.ext.validation import _method_deprecates_geometry
 from linref.ext.lrs import LRS
 from linref.options import options, set_default_lrs
@@ -2378,11 +2378,15 @@ class LRS_Accessor(object):
         keep: str = 'inside',
         predicate: str = 'covered_by',
         cut_geom: bool = True,
+        invalid_topology: str = 'warn',
     ) -> pd.DataFrame:
         """
-        Clip linearly-referenced events to a polygon boundary. Events are
-        split where the polygon boundary intersects event geometries, then
-        filtered by their spatial relationship to the polygon.
+        Clip linearly-referenced events to a polygon boundary. The portion of
+        each event geometry which falls inside (or outside) the mask is
+        retained, its begin and end measures are recovered by projecting the
+        endpoints of that portion onto the M-enabled geometry of the source
+        event, and its geometries are cut from the source event at those
+        measures.
 
         Parameters
         ----------
@@ -2390,32 +2394,56 @@ class LRS_Accessor(object):
             The polygon geometry or collection of polygon geometries to clip
             against. Must be Polygon or MultiPolygon type.
         keep : {'inside', 'outside'}, default 'inside'
-            Which split segments to retain:
-            - 'inside' : Keep segments that satisfy the predicate against the
-              mask geometry.
-            - 'outside' : Keep segments that do not satisfy the predicate.
-        predicate : str, default 'covered_by'
-            The spatial predicate used to classify segments as "inside" the
-            mask. Common choices:
-            - 'covered_by' : Segment is inside or on the boundary of the mask.
-            - 'within' : Segment is strictly inside the mask (boundary-
-              coincident segments are excluded).
+            Which clipped portions to retain:
+            - 'inside' : Keep the portions of events covered by the mask.
+            - 'outside' : Keep the portions of events not covered by the mask.
+        predicate : {'covered_by', 'within'}, default 'covered_by'
+            How to classify the portions of events which run along the mask
+            boundary:
+            - 'covered_by' : They are covered by the mask, so they are kept
+              with ``keep='inside'``.
+            - 'within' : They are not within the mask, so they are kept with
+              ``keep='outside'``.
         cut_geom : bool, default True
-            Whether to cut new geometries for the split events from the
-            original M-enabled geometries. When True, the result is a
-            GeoDataFrame with valid geometries for each segment.
+            Whether to retain clipped geometries in the result. When True, the
+            result is a GeoDataFrame whose geometries and M-enabled geometries
+            are cut from the source events at the clipped measures, so they
+            carry the source events' M values. When False, the geometry and
+            M-enabled geometry columns are dropped and only the clipped
+            measures are returned.
+        invalid_topology : {'warn', 'ignore', 'raise'}, default 'warn'
+            How to handle events with complex or closed geometries, which
+            clip cannot handle:
+            - 'warn' : Skip them with a ``GeometryTopologyWarning``.
+            - 'ignore' : Skip them silently.
+            - 'raise' : Raise a ``GeometryTopologyError``.
 
         Returns
         -------
         df : DataFrame or GeoDataFrame
-            A new DataFrame with events clipped to the mask boundary. Returns
-            a GeoDataFrame if ``cut_geom`` is True.
+            A new DataFrame with events clipped to the mask boundary, in
+            standard sort order. Returns a GeoDataFrame if ``cut_geom`` is
+            True.
         """
         # Validate keep parameter
         if keep not in ('inside', 'outside'):
             raise ValueError(
                 f"Invalid value for `keep`: '{keep}'. "
                 "Must be 'inside' or 'outside'."
+            )
+
+        # Validate predicate parameter
+        if predicate not in ('covered_by', 'within'):
+            raise ValueError(
+                f"Invalid value for `predicate`: '{predicate}'. "
+                "Must be 'covered_by' or 'within'."
+            )
+
+        # Validate invalid_topology parameter
+        if invalid_topology not in ('warn', 'ignore', 'raise'):
+            raise ValueError(
+                f"Invalid value for `invalid_topology`: '{invalid_topology}'. "
+                "Must be 'warn', 'ignore', or 'raise'."
             )
 
         # Validate mask is polygon type
@@ -2440,30 +2468,108 @@ class LRS_Accessor(object):
                 "geometries. Use `split()` for LineString masks."
             )
 
-        # Split events at polygon boundaries
-        result = self.split(mask, cut_geom=cut_geom)
-
-        # Build the filter polygon
-        filter_geom = shapely.union_all(mask_geom)
-
-        # Filter by spatial predicate on event geometries
-        geom_col = self.geom_col
-        geom_series = gpd.GeoSeries(
-            result[geom_col].values,
-            crs=getattr(self.df, 'crs', None),
+        # Skip events whose geometry passes the same location more than once,
+        # since the measures of their clipped parts cannot be recovered by
+        # projection. Skipped geometries are replaced with None rather than
+        # dropped, so overlay results stay aligned with the source rows.
+        geoms = np.asarray(self.df[self.geom_col].values)
+        # Missing geometries are not simple to shapely, but are not complex
+        # or closed either, so they are excluded from the check
+        complex_or_closed = (
+            (~shapely.is_simple(geoms) | shapely.is_closed(geoms))
+            & ~shapely.is_missing(geoms)
         )
-        try:
-            mask_test = getattr(geom_series, predicate)(filter_geom)
-        except AttributeError:
-            raise ValueError(
-                f"Invalid value for `predicate`: '{predicate}'. "
-                "Must be a valid spatial predicate method of GeoSeries."
+        if complex_or_closed.any():
+            msg = (
+                "Events in the dataframe must all have simple, open "
+                "geometries, since complex or closed geometries cannot be "
+                "clipped reliably. Use `shapely.is_simple` and "
+                "`shapely.is_closed` to identify events with complex or "
+                "closed geometries."
             )
-        if keep == 'outside':
-            mask_test = ~mask_test
-        result = result[mask_test].reset_index(drop=True)
+            if invalid_topology == 'raise':
+                raise GeometryTopologyError(msg)
+            if invalid_topology == 'warn':
+                warnings.warn(
+                    f"{msg} These events were skipped.",
+                    GeometryTopologyWarning,
+                    stacklevel=3,
+                )
+            geoms = np.where(complex_or_closed, None, geoms)
 
-        return result
+        # Union the mask polygons and clip event geometries against them.
+        # Intersection keeps the portions covered by the mask, difference the
+        # portions not covered by it.
+        mask_union = shapely.union_all(mask_geom)
+        if keep == 'inside':
+            clipped = shapely.intersection(geoms, mask_union)
+        else:
+            clipped = shapely.difference(geoms, mask_union)
+
+        # Portions running along the mask boundary are covered by the mask
+        # but not within it, so for `within` move them from the inside
+        # portions to the outside portions. They are taken from an overlay of
+        # each event with the boundary, rather than by overlaying the clipped
+        # portions with the boundary again, which leaves slivers where the
+        # computed crossing points miss the boundary.
+        if predicate == 'within':
+            on_boundary = shapely.intersection(geoms, shapely.boundary(mask_union))
+            if keep == 'inside':
+                clipped = shapely.difference(clipped, on_boundary)
+            else:
+                clipped = shapely.union(clipped, on_boundary)
+
+        # Flatten clipped geometries to their component parts, tracking the
+        # source event each part was clipped from. Overlay can return Points,
+        # such as where the mask boundary grazes an event without crossing it,
+        # and an empty LineString where nothing of an event is retained;
+        # neither is a valid output event.
+        clipped_parts, source_index = shapely.get_parts(clipped, return_index=True)
+        retain = (shapely.get_type_id(clipped_parts) == 1) & ~shapely.is_empty(clipped_parts)
+        clipped_parts, source_index = clipped_parts[retain], source_index[retain]
+
+        # Assemble the clipped events, retaining source event attributes
+        result = self.df.iloc[source_index].copy().reset_index(drop=True)
+        if not cut_geom:
+            result = result.drop(
+                columns=[self.geom_col, self.geom_m_col], errors='ignore'
+            )
+        result = result.lr.lrs_like(self)
+        if len(result) == 0:
+            return result
+
+        # Recover measures by projecting the first and last points of each
+        # clipped part onto the M-enabled geometry of its source event,
+        # taking the lower as the begin measure in case a part runs against
+        # its source event
+        source_geoms_m = np.asarray(self.geoms_m)[source_index]
+        beg_m = geometry.line_locate_point_m(
+            source_geoms_m, shapely.get_point(clipped_parts, 0), m=True
+        )
+        end_m = geometry.line_locate_point_m(
+            source_geoms_m, shapely.get_point(clipped_parts, -1), m=True
+        )
+        result[self.beg_col] = np.minimum(beg_m, end_m)
+        result[self.end_col] = np.maximum(beg_m, end_m)
+
+        # Replace the inherited geometries, which still describe the full
+        # source events, with geometries cut from the source events at the
+        # clipped measures
+        if cut_geom:
+            cut_geoms_m = np.array([
+                source_geom_m.cut(beg, end, m=True) for source_geom_m, beg, end in
+                zip(source_geoms_m, result[self.beg_col], result[self.end_col])
+            ])
+            result[self.geom_col] = gpd.GeoSeries(
+                [geom_m.geom for geom_m in cut_geoms_m],
+                crs=getattr(self.df, 'crs', None),
+            )
+            if self.geom_m_col in result.columns:
+                result[self.geom_m_col] = cut_geoms_m
+
+        # Overlay does not guarantee the ordering of parts along their source
+        # event geometries
+        return result.lr.sort_standard().reset_index(drop=True)
 
     @_method_require(is_linear=True)
     def integrate(
