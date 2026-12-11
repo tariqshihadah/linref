@@ -46,34 +46,36 @@ def integrate(objs, fill_gaps=False, split_at_locs=False, expand=False, return_i
         if not isinstance(obj, base.EventsData):
             raise TypeError("All input objects must be EventsData class instances.")
         
-    # Iterate over all unique groups and integrate events within each group
-    unique_groups = np.unique(np.concatenate([obj.groups for obj in objs]))
-    new_groups = []
-    new_begs = []
-    new_ends = []
-    for group in unique_groups:
-        # Get all unique event edges within each group in each collection
-        edges = []
-        for obj in objs:
-            data = obj.select_group(group)
-            if data.is_linear:
-                edges.append(data.begs)
-                edges.append(data.ends)
-            if data.is_located and split_at_locs:
-                edges.append(data.locs)
+    # Collect all event edges with their groups across all collections
+    groups = []
+    edges = []
+    for obj in objs:
+        if obj.is_linear:
+            groups.extend([obj.groups_data, obj.groups_data])
+            edges.extend([obj.begs, obj.ends])
+        if obj.is_located and split_at_locs:
+            groups.append(obj.groups_data)
+            edges.append(obj.locs)
+    unique_groups, codes = np.unique(np.concatenate(groups), return_inverse=True)
+    edges = np.concatenate(edges)
 
-        # Find unique edges and their corresponding groups
-        unique_edges = np.unique(np.concatenate(edges))
-        new_groups.append(np.full(len(unique_edges) - 1, group))
-        new_begs.append(unique_edges[:-1])
-        new_ends.append(unique_edges[1:])
+    # Sort edges once by group and position and drop duplicates; sorting all
+    # groups together avoids a full scan of every collection for each group
+    order = np.lexsort((edges, codes))
+    codes = codes[order]
+    edges = edges[order]
+    keep = np.ones(len(edges), dtype=bool)
+    keep[1:] = (codes[1:] != codes[:-1]) | (edges[1:] != edges[:-1])
+    codes = codes[keep]
+    edges = edges[keep]
 
-    # Prepare new events data object
+    # Consecutive unique edges within the same group bound each new event
+    same_group = codes[1:] == codes[:-1]
     integrated = objs[0].from_similar(
         index=None,
-        groups=np.concatenate(new_groups),
-        begs=np.concatenate(new_begs),
-        ends=np.concatenate(new_ends),
+        groups=unique_groups[codes[:-1][same_group]] if objs[0].is_grouped else None,
+        begs=edges[:-1][same_group],
+        ends=edges[1:][same_group],
     )
 
     # Relate new events to original events
