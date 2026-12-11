@@ -855,6 +855,63 @@ class TestAggregationMethods(unittest.TestCase):
         self.assertIn(result[1], [10.0, 20.0])
 
 
+class TestLengthWeightedAggregation(unittest.TestCase):
+    """
+    Overlay-based mean and mode are weighted by overlap length, regardless of
+    the lengths of the source events (GitHub issue #51).
+    """
+
+    def setUp(self):
+        # Two identical target events, each in its own group
+        self.left = base.EventsData(
+            begs=np.array([10.0, 10.0]),
+            ends=np.array([20.0, 20.0]),
+            groups=np.array([1, 2])
+        )
+        # Group 1: a long 'A' event overlapping 6 units and a short 'B' event
+        #   fully contained, overlapping 4 units.
+        # Group 2: 'A' split into two short pieces overlapping 4 units total
+        #   and a long 'B' event overlapping 6 units.
+        self.right = base.EventsData(
+            begs=np.array([0.0, 16.0, 10.0, 12.0, 14.0]),
+            ends=np.array([16.0, 20.0, 12.0, 14.0, 40.0]),
+            groups=np.array([1, 1, 2, 2, 2])
+        )
+        self.categ = np.array(['A', 'B', 'A', 'A', 'B'], dtype=object)
+        self.values = np.array([10.0, 20.0, 10.0, 10.0, 20.0])
+        self.relation = relate.EventsRelation(self.left, self.right)
+
+    def test_mode_unequal_source_lengths(self):
+        result = self.relation.mode(data=self.categ)
+        np.testing.assert_array_equal(result, ['A', 'B'])
+
+    def test_mean_unequal_source_lengths(self):
+        result = self.relation.mean(data=self.values)
+        # (6 * 10 + 4 * 20) / 10 and (4 * 10 + 6 * 20) / 10
+        np.testing.assert_allclose(result, [14.0, 16.0])
+
+    def test_mode_and_mean_axis0(self):
+        relation = relate.EventsRelation(self.right, self.left)
+        np.testing.assert_array_equal(
+            relation.mode(data=self.categ, axis=0), ['A', 'B'])
+        np.testing.assert_allclose(
+            relation.mean(data=self.values, axis=0), [14.0, 16.0])
+
+    def test_explicit_norm_by_overrides_weighting(self):
+        # Weighting by share of each source event favors the short events
+        result = self.relation.mode(data=self.categ, norm_by='right')
+        np.testing.assert_array_equal(result, ['B', 'A'])
+
+    def test_aggregator_call_order(self):
+        # Cached overlay data from one aggregator must not leak into another
+        # that uses different overlay weights.
+        ones = np.ones(5)
+        expected_sum = [6 / 16 + 4 / 4, 2 / 2 + 2 / 2 + 6 / 26]
+        np.testing.assert_allclose(self.relation.mean(data=self.values), [14.0, 16.0])
+        np.testing.assert_allclose(self.relation.sum(data=ones), expected_sum)
+        np.testing.assert_allclose(self.relation.mean(data=self.values), [14.0, 16.0])
+
+
 class TestAggregationWithPointEvents(unittest.TestCase):
     """Test cases for aggregation with point events."""
     
