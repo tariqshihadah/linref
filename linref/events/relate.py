@@ -441,6 +441,8 @@ class EventsRelation(object):
         # Adjust kwargs for axis
         if not 'norm_by' in kwargs:
             kwargs['norm_by'] = 'right' if axis == 1 else 'left'
+        if 'normalize' not in kwargs:
+            kwargs['normalize'] = True
         if 'profile' not in kwargs:
             kwargs['profile'] = None
         if self.overlay_data is not None:
@@ -732,6 +734,18 @@ class EventsRelation(object):
     # ----------------------------------------------------------------------- #
     # Aggregation methods
     # ----------------------------------------------------------------------- #
+
+    def _length_weighted_kwargs(self, method, kwargs) -> dict:
+        """
+        Default overlay weights to absolute overlap lengths for aggregators 
+        that characterize each target event by the values along its length 
+        (e.g., mean and mode), unless normalization options are provided.
+        """
+        if method is None:
+            method = 'overlay' if (self.left.is_linear and self.right.is_linear) else 'intersect'
+        if method == 'overlay' and not {'normalize', 'norm_by', 'profile'} & kwargs.keys():
+            kwargs = {**kwargs, 'normalize': False}
+        return kwargs
 
     @_validate_agg_axis_wrapper
     def count(self, axis: int = 1, **kwargs) -> np.ndarray:
@@ -1128,8 +1142,9 @@ class EventsRelation(object):
         method : {'intersect', 'overlay'}, optional
             The method to use for the events relationship data being 
             aggregated. If 'overlay', the overlay data will be used, producing
-            a length-weighted mean. If 'intersect', the intersection data will
-            be used, producing a count-weighted mean.
+            a mean weighted by the length of overlap with each target event. 
+            If 'intersect', the intersection data will be used, producing a 
+            count-weighted mean.
             If not provided, the 'intersect' method will be used if point 
             events are being aggregated, otherwise the 'overlay' method will be
             used. If 'overlay' is selected but one or both event datasets are
@@ -1142,7 +1157,9 @@ class EventsRelation(object):
             Whether to squeeze the output array to a 1D array if possible.
         **kwargs
             Additional keyword arguments to pass to the intersection or overlay
-            methods if they have not been previously computed and cached.
+            methods if they have not been previously computed and cached. For
+            the overlay method, weights are unnormalized overlap lengths 
+            unless `normalize`, `norm_by`, or `profile` is provided.
 
         Returns
         -------
@@ -1155,6 +1172,7 @@ class EventsRelation(object):
             1D array if possible.
         """
         # Check for cached data
+        kwargs = self._length_weighted_kwargs(method, kwargs)
         arr = self._get_method_data(method, axis, **kwargs)
         
         # Perform aggregation
@@ -1202,8 +1220,10 @@ class EventsRelation(object):
         method : {'intersect', 'overlay'}, optional
             The method to use for the events relationship data being 
             aggregated. If 'overlay', the overlay data will be used, producing
-            a length-weighted mode. If 'intersect', the intersection data will
-            be used, producing a count-weighted mode.
+            a mode weighted by the length of overlap with each target event 
+            (i.e., the value covering the greatest length of each target 
+            event). If 'intersect', the intersection data will be used, 
+            producing a count-weighted mode.
             If not provided, the 'intersect' method will be used if point 
             events are being aggregated, otherwise the 'overlay' method will be
             used. If 'overlay' is selected but one or both event datasets are
@@ -1212,7 +1232,9 @@ class EventsRelation(object):
             Whether to squeeze the output array to a 1D array if possible.
         **kwargs
             Additional keyword arguments to pass to the intersection or overlay
-            methods if they have not been previously computed and cached.
+            methods if they have not been previously computed and cached. For
+            the overlay method, weights are unnormalized overlap lengths 
+            unless `normalize`, `norm_by`, or `profile` is provided.
 
         Returns
         -------
@@ -1225,6 +1247,7 @@ class EventsRelation(object):
             1D array if possible.
         """
         # Check for cached data
+        kwargs = self._length_weighted_kwargs(method, kwargs)
         arr = self._get_method_data(method, axis, **kwargs).tocsr() # Indexing requires CSR
         arr = arr if axis == 0 else arr.T
         
