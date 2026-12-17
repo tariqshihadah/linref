@@ -1170,7 +1170,16 @@ class LRS_Accessor(object):
                     f"columns. Received {len(other.lr.lrs.key_col)} "
                     f"columns, but expected {len(self.lrs.key_col)}."
                 )
-            
+            # Known limitation (GH #53): key column names must currently match
+            if list(self.lrs.key_col) != list(other.lr.lrs.key_col):
+                raise LRSCompatibilityError(
+                    "LRS of other DataFrame has different key column names. "
+                    f"Received {list(other.lr.lrs.key_col)}, but expected "
+                    f"{list(self.lrs.key_col)}. Key column names must "
+                    "currently be identical between DataFrames for this "
+                    "operation; rename the key columns in one DataFrame "
+                    "to match the other (known issue, see linref GH #53)."
+                )
             if self.events.groups.dtype != other.lr.events.groups.dtype:
                 raise LRSCompatibilityError("LRS of other DataFrame has different key column data types.")
         return other
@@ -3988,6 +3997,17 @@ def check_compatibility(dfs: list[pd.DataFrame]) -> list[pd.DataFrame]:
                     "of key columns than the dataframe at index 0. Received "
                     f"{len(df.lr.key_col)} columns, but expected "
                     f"{len(primary_df.lr.key_col)}."
+                )
+            # Key column names; known limitation (GH #53)
+            if list(primary_df.lr.key_col) != list(df.lr.key_col):
+                raise LRSCompatibilityError(
+                    f"LRS of dataframe at index {i + 1} has different key "
+                    "column names than the dataframe at index 0. Received "
+                    f"{list(df.lr.key_col)}, but expected "
+                    f"{list(primary_df.lr.key_col)}. Key column names must "
+                    "currently be identical between dataframes for this "
+                    "operation; rename the key columns to match (known "
+                    "issue, see linref GH #53)."
                 )
             # Key column data types
             if primary_df.lr.events.groups.dtype != df.lr.events.groups.dtype:
