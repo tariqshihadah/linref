@@ -1030,6 +1030,18 @@ class TestCompatibilityFunctions(unittest.TestCase):
         with self.assertRaises(LRSCompatibilityError):
             check_compatibility([df1, df2])
 
+    def test_check_compatibility_different_key_names(self):
+        """Mismatched key column names raise a clear error (GH #53)."""
+        df1 = pd.DataFrame({'RouteID': ['A'], 'beg': [0.0], 'end': [1.0]}) \
+            .lr.set_lrs(key_col=['RouteID'], beg_col='beg', end_col='end')
+        df2 = pd.DataFrame({'ROUTEID': ['A'], 'beg': [0.0], 'end': [1.0]}) \
+            .lr.set_lrs(key_col=['ROUTEID'], beg_col='beg', end_col='end')
+
+        with self.assertRaisesRegex(LRSCompatibilityError, 'key column names'):
+            check_compatibility([df1, df2])
+        with self.assertRaisesRegex(LRSCompatibilityError, 'key column names'):
+            df2.lr.relate(df1)
+
 
 class TestDefaultLRS(unittest.TestCase):
     """Test default LRS functionality."""
