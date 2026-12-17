@@ -11,7 +11,6 @@ Tests cover:
 
 import unittest
 import os
-import warnings
 import numpy as np
 import pandas as pd
 import geopandas as gpd
@@ -21,7 +20,11 @@ import linref
 from linref import LRS, LRS_Accessor, integrate
 from linref.options import options, set_default_lrs
 from linref.ext.base import check_compatibility
-from linref.errors import LRSConfigurationError, LRSCompatibilityError
+from linref.errors import (
+    LRSConfigurationError, LRSCompatibilityError, GeometryTopologyError,
+    GeometryMeasureError, GeometryScaleWarning,
+)
+from linref.geometry import LineStringM
 
 
 class TestLRSInit(unittest.TestCase):
@@ -447,6 +450,147 @@ class TestLRSAccessorProperties(unittest.TestCase):
         self.assertIn('LN', accessor_str)  # Linear
 
 
+class TestLRSValidation(unittest.TestCase):
+    """Test LRS component validators and their method guards."""
+
+    def test_validate_grouped(self):
+        df = pd.DataFrame({'route': ['A', None]}).lr.set_lrs(
+            key_col=['route'])
+
+        self.assertTrue(df.lr.validate_grouped())
+        self.assertFalse(df.lr.validate_grouped(complete=True, errors='ignore'))
+        with self.assertRaisesRegex(LRSConfigurationError, 'null values'):
+            df.lr.validate_grouped(complete=True)
+
+        missing = pd.DataFrame({'other': ['A']}).lr.set_lrs(key_col=['route'])
+        self.assertFalse(missing.lr.is_grouped)
+        with self.assertRaisesRegex(LRSConfigurationError, 'missing'):
+            missing.lr.validate_grouped()
+
+    def test_validate_located_and_point(self):
+        point_df = pd.DataFrame({'loc': [0, 1]}).lr.set_lrs(loc_col='loc')
+        self.assertTrue(point_df.lr.validate_located())
+        self.assertTrue(point_df.lr.validate_point())
+        self.assertTrue(point_df.lr.is_point)
+
+        text_df = pd.DataFrame({'loc': ['0', '1']}).lr.set_lrs(loc_col='loc')
+        self.assertFalse(text_df.lr.is_located)
+        self.assertFalse(text_df.lr.validate_located(errors='ignore'))
+        with self.assertRaisesRegex(LRSConfigurationError, 'numeric dtype'):
+            text_df.lr.validate_point()
+
+        bool_df = pd.DataFrame({'loc': [True, False]}).lr.set_lrs(loc_col='loc')
+        self.assertFalse(bool_df.lr.validate_located(errors='ignore'))
+
+    def test_validate_linear_dtype_and_completeness(self):
+        df = pd.DataFrame({
+            'beg': [0.0, np.nan],
+            'end': [1.0, 2.0],
+        }).lr.set_lrs(beg_col='beg', end_col='end', closed='right')
+
+        self.assertTrue(df.lr.validate_linear())
+        self.assertTrue(df.lr.is_linear)
+        self.assertFalse(df.lr.validate_linear(complete=True, errors='ignore'))
+        with self.assertRaisesRegex(LRSConfigurationError, 'null values'):
+            df.lr.validate_linear(complete=True)
+
+        text_df = pd.DataFrame({'beg': ['0'], 'end': ['1']}).lr.set_lrs(
+            beg_col='beg', end_col='end', closed='right')
+        self.assertFalse(text_df.lr.is_linear)
+        self.assertFalse(text_df.lr.validate_linear(errors='ignore'))
+        with self.assertRaisesRegex(LRSConfigurationError, 'numeric dtypes'):
+            text_df.lr.dissolve()
+
+    def test_validate_spatial_type_and_completeness(self):
+        df = pd.DataFrame({
+            'geometry': [LineString([(0, 0), (1, 1)])],
+        }).lr.set_lrs(geom_col='geometry')
+        self.assertTrue(df.lr.validate_spatial())
+        self.assertTrue(df.lr.is_spatial)
+
+        text_df = pd.DataFrame({'geometry': ['LINESTRING (0 0, 1 1)']}).lr.set_lrs(
+            geom_col='geometry')
+        self.assertFalse(text_df.lr.is_spatial)
+        self.assertFalse(text_df.lr.validate_spatial(errors='ignore'))
+
+        empty_df = pd.DataFrame({'geometry': [LineString()]}).lr.set_lrs(
+            geom_col='geometry')
+        self.assertTrue(empty_df.lr.validate_spatial())
+        self.assertFalse(
+            empty_df.lr.validate_spatial(complete=True, errors='ignore'))
+
+    def test_validate_spatial_m_type(self):
+        geom_m = LineStringM(
+            LineString([(0, 0), (1, 1)]), m=[0.0, 1.0])
+        df = pd.DataFrame({'geometry_m': [geom_m]}).lr.set_lrs(
+            geom_m_col='geometry_m')
+        self.assertTrue(df.lr.validate_spatial_m())
+        self.assertTrue(df.lr.is_spatial_m)
+
+        wkt_df = pd.DataFrame({
+            'geometry_m': ['LINESTRING M (0 0 0, 1 1 1)'],
+        }).lr.set_lrs(geom_m_col='geometry_m')
+        self.assertFalse(wkt_df.lr.is_spatial_m)
+        with self.assertRaisesRegex(LRSConfigurationError, 'parse_geom_m_wkt'):
+            wkt_df.lr.validate_spatial_m()
+
+        no_m_df = pd.DataFrame({
+            'geometry_m': [LineStringM(LineString([(0, 0), (1, 1)]))],
+        }).lr.set_lrs(geom_m_col='geometry_m')
+        self.assertFalse(no_m_df.lr.validate_spatial_m(errors='ignore'))
+
+    def test_validate_spatial_m_consistency(self):
+        geom = LineString([(0, 0), (1, 1)])
+        geom_m = LineStringM(geom, m=[0.0, 1.0])
+        matching = pd.DataFrame({
+            'beg': [0.0],
+            'end': [1.0],
+            'geometry': [geom],
+            'geometry_m': [geom_m],
+        }).lr.set_lrs(
+            beg_col='beg', end_col='end', geom_col='geometry',
+            geom_m_col='geometry_m', closed='right')
+        self.assertTrue(matching.lr.validate_spatial_m(bounds=True, geometry=True))
+
+        bad_bounds = matching.copy()
+        bad_bounds['end'] = [2.0]
+        with self.assertRaises(GeometryMeasureError):
+            bad_bounds.lr.validate_spatial_m(bounds=True)
+
+        bad_geometry = matching.copy()
+        bad_geometry['geometry'] = [LineString([(0, 0), (2, 2)])]
+        with self.assertRaises(GeometryMeasureError):
+            bad_geometry.lr.validate_spatial_m(geometry=True)
+
+        unparsed = matching.copy()
+        unparsed['geometry_m'] = ['LINESTRING M (0 0 0, 1 1 1)']
+        with self.assertRaisesRegex(LRSConfigurationError, 'LineStringM'):
+            unparsed.lr.validate_spatial_m(check_type=False, bounds=True)
+
+    def test_validate_optional_chaining(self):
+        unchained = pd.DataFrame({'route': ['A']}).lr.set_lrs(
+            key_col=['route'])
+        self.assertFalse(unchained.lr.is_chained)
+        self.assertFalse(unchained.lr.validate_chained(errors='ignore'))
+
+        chained = pd.DataFrame({'route': ['A'], 'chain': [0]}).lr.set_lrs(
+            key_col=['route'], chain_col='chain')
+        self.assertTrue(chained.lr.is_chained)
+        self.assertTrue(chained.lr.validate_chained())
+
+    def test_validation_decorator_adds_method_context(self):
+        df = pd.DataFrame({'route': ['A']}).lr.set_lrs(
+            key_col=['route'], beg_col='beg', end_col='end', closed='right')
+
+        with self.assertRaises(LRSConfigurationError) as error:
+            df.lr.dissolve()
+
+        self.assertIn('dissolve', str(error.exception))
+        self.assertIn('linear-event data', str(error.exception))
+        self.assertIn("['beg', 'end']", str(error.exception))
+        self.assertIsInstance(error.exception.__cause__, LRSConfigurationError)
+
+
 class TestLRSAccessorMethods(unittest.TestCase):
     """Test LRS_Accessor methods."""
 
@@ -615,6 +759,22 @@ class TestEventOperations(unittest.TestCase):
             LineString([(0, 0), (1, 0), (2, 0)])
         ))
 
+    def test_dissolve_null_retain_column_raises(self):
+        """Dissolving with a null-containing retain column raises ValueError."""
+        df = self.df.copy()
+        df.loc[0, 'attr'] = None
+        with self.assertRaises(ValueError) as ctx:
+            df.lr.dissolve(retain=['attr'])
+        self.assertIn('attr', str(ctx.exception))
+
+    def test_dissolve_null_key_column_raises(self):
+        """Dissolving with a null-containing LRS key column raises ValueError."""
+        df = self.df.copy()
+        df.loc[0, 'route'] = None
+        with self.assertRaises(ValueError) as ctx:
+            df.lr.dissolve(retain=['attr'])
+        self.assertIn('route', str(ctx.exception))
+
     def test_resegment(self):
         """Test resegmenting events."""
         df_resegmented = self.df.lr.resegment(length=0.5, fill='cut', cut_geom=False)
@@ -669,6 +829,160 @@ class TestEventOperations(unittest.TestCase):
         self.assertTrue(result.lr.lrs == df_eclipsed.lr.lrs)
 
 
+class TestGeometryScale(unittest.TestCase):
+    """Test the geometry_scale and invalid_geometry_scale properties."""
+
+    def _spatial_lrs(self, begs, ends, geoms):
+        """Build a spatial, linear LRS from measures and geometries."""
+        df = pd.DataFrame({
+            'route': ['A'] * len(begs),
+            'beg': begs,
+            'end': ends,
+            'geometry': geoms,
+        })
+        return df.lr.set_lrs(
+            key_col=['route'], beg_col='beg', end_col='end',
+            geom_col='geometry', closed='right'
+        )
+
+    def test_scale_healthy(self):
+        """A matching measure and geometry length yields a scale of 1."""
+        df = self._spatial_lrs([0.0], [1.0], [LineString([(0, 0), (1, 0)])])
+        self.assertAlmostEqual(df.lr.geometry_scale[0], 1.0)
+        self.assertFalse(df.lr.invalid_geometry_scale.any())
+
+    def test_scale_collapsed_is_zero(self):
+        """A zero measure length over a non-zero geometry yields scale 0."""
+        df = self._spatial_lrs([0.0], [0.0], [LineString([(0, 0), (1, 0)])])
+        self.assertEqual(df.lr.geometry_scale[0], 0.0)
+        self.assertTrue(df.lr.invalid_geometry_scale.all())
+
+    def test_scale_zero_length_geometry_is_inf(self):
+        """A non-zero measure over a zero-length geometry yields scale inf."""
+        df = self._spatial_lrs([0.0], [1.0], [LineString([(0, 0), (0, 0)])])
+        self.assertTrue(np.isinf(df.lr.geometry_scale[0]))
+        self.assertTrue(df.lr.invalid_geometry_scale.all())
+
+    def test_scale_degenerate_is_nan(self):
+        """A zero measure over a zero-length geometry yields scale NaN."""
+        df = self._spatial_lrs([0.0], [0.0], [LineString([(0, 0), (0, 0)])])
+        self.assertTrue(np.isnan(df.lr.geometry_scale[0]))
+        self.assertTrue(df.lr.invalid_geometry_scale.all())
+
+    def test_scale_none_when_not_spatial(self):
+        """geometry_scale is None when the LRS is not both linear and spatial."""
+        df = pd.DataFrame({
+            'route': ['A'], 'beg': [0.0], 'end': [1.0]
+        }).lr.set_lrs(key_col=['route'], beg_col='beg', end_col='end', closed='right')
+        self.assertIsNone(df.lr.geometry_scale)
+        self.assertIsNone(df.lr.invalid_geometry_scale)
+
+
+class TestGenerateLinearEventsScale(unittest.TestCase):
+    """Test geometry-scale guards in generate_linear_events."""
+
+    def test_zero_length_geometry_raises(self):
+        """Zero-length geometries are rejected up front."""
+        df = pd.DataFrame({
+            'route': ['A', 'A'],
+            'geometry': [
+                LineString([(0, 0), (1, 0)]),
+                LineString([(1, 0), (1, 0)]),
+            ],
+        }).lr.set_lrs(key_col=['route'], geom_col='geometry')
+        with self.assertRaises(GeometryTopologyError):
+            df.lr.generate_linear_events()
+
+    def test_rounding_collapse_warns(self):
+        """Rounding a short segment to zero measure length warns."""
+        df = pd.DataFrame({
+            'route': ['A', 'A'],
+            'geometry': [
+                LineString([(0, 0), (1, 0)]),
+                LineString([(1, 0), (1.001, 0)]),
+            ],
+        }).lr.set_lrs(key_col=['route'], geom_col='geometry')
+        with self.assertWarns(GeometryScaleWarning):
+            df.lr.generate_linear_events(scale=1.0, decimals=2)
+
+
+class TestDissolveZeroLengthWarning(unittest.TestCase):
+    """Test the zero-length event warning in dissolve."""
+
+    def test_zero_length_event_warns(self):
+        """Dissolving events that include a zero-length event warns."""
+        df = pd.DataFrame({
+            'route': ['A', 'A', 'A'],
+            'beg': [0.0, 1.0, 1.0],
+            'end': [1.0, 1.0, 2.0],
+            'attr': ['x', 'x', 'x'],
+        }).lr.set_lrs(key_col=['route'], beg_col='beg', end_col='end', closed='right')
+        with self.assertWarns(GeometryScaleWarning):
+            df.lr.dissolve(retain=['attr'])
+
+
+class TestDistanceToNext(unittest.TestCase):
+    """Test the distance_to_next method."""
+
+    def setUp(self):
+        """Set up linear and point test DataFrames."""
+        # Linear events with a gap in group A and an overlap in group A
+        self.df_linear = pd.DataFrame({
+            'route': ['A', 'A', 'A', 'B', 'B'],
+            'beg': [0.0, 6.0, 9.0, 0.0, 5.0],
+            'end': [5.0, 10.0, 12.0, 4.0, 8.0],
+        }).lr.set_lrs(key_col='route', beg_col='beg', end_col='end', closed='right')
+        # Point events
+        self.df_point = pd.DataFrame({
+            'route': ['A', 'A', 'A', 'B'],
+            'loc': [0.0, 3.0, 10.0, 2.0],
+        }).lr.set_lrs(key_col='route', loc_col='loc')
+
+    def test_default_linear_gap(self):
+        """Default anchor measures the ends->begs gap, last-in-group is NaN."""
+        result = self.df_linear.lr.distance_to_next()
+        self.assertIsInstance(result, pd.Series)
+        np.testing.assert_array_equal(
+            result.values, [1.0, -1.0, np.nan, 1.0, np.nan])
+
+    def test_default_point_locs(self):
+        """Point events default to locs->locs distance."""
+        result = self.df_point.lr.distance_to_next()
+        np.testing.assert_array_equal(result.values, [3.0, 7.0, np.nan, np.nan])
+
+    def test_direction_backward(self):
+        """Backward attributes the gap to the later event, first-in-group NaN."""
+        result = self.df_linear.lr.distance_to_next(direction='backward')
+        np.testing.assert_array_equal(
+            result.values, [np.nan, 1.0, -1.0, np.nan, 1.0])
+
+    def test_negatives_zero(self):
+        """Overlaps (negative distances) are clamped to zero."""
+        result = self.df_linear.lr.distance_to_next(negatives='zero')
+        np.testing.assert_array_equal(
+            result.values, [1.0, 0.0, np.nan, 1.0, np.nan])
+
+    def test_negatives_raise(self):
+        """Negative distances raise when negatives='raise'."""
+        with self.assertRaises(ValueError):
+            self.df_linear.lr.distance_to_next(negatives='raise')
+
+    def test_anchor_tuple(self):
+        """A single anchor string applies to both events."""
+        result = self.df_linear.lr.distance_to_next(anchor='begs')
+        np.testing.assert_array_equal(
+            result.values, [6.0, 3.0, np.nan, 5.0, np.nan])
+
+    def test_sort_realignment(self):
+        """Unsorted input with sort=True realigns to original DataFrame order."""
+        shuffled = self.df_linear.iloc[[2, 0, 4, 1, 3]]
+        result = shuffled.lr.distance_to_next()
+        # Values align to original rows regardless of input order
+        expected = pd.Series(
+            [np.nan, 1.0, np.nan, -1.0, 1.0], index=[2, 0, 4, 1, 3])
+        np.testing.assert_array_equal(result.values, expected.values)
+
+
 class TestCompatibilityFunctions(unittest.TestCase):
     """Test compatibility checking functions."""
 
@@ -715,6 +1029,18 @@ class TestCompatibilityFunctions(unittest.TestCase):
         
         with self.assertRaises(LRSCompatibilityError):
             check_compatibility([df1, df2])
+
+    def test_check_compatibility_different_key_names(self):
+        """Mismatched key column names raise a clear error (GH #53)."""
+        df1 = pd.DataFrame({'RouteID': ['A'], 'beg': [0.0], 'end': [1.0]}) \
+            .lr.set_lrs(key_col=['RouteID'], beg_col='beg', end_col='end')
+        df2 = pd.DataFrame({'ROUTEID': ['A'], 'beg': [0.0], 'end': [1.0]}) \
+            .lr.set_lrs(key_col=['ROUTEID'], beg_col='beg', end_col='end')
+
+        with self.assertRaisesRegex(LRSCompatibilityError, 'key column names'):
+            check_compatibility([df1, df2])
+        with self.assertRaisesRegex(LRSCompatibilityError, 'key column names'):
+            df2.lr.relate(df1)
 
 
 class TestDefaultLRS(unittest.TestCase):
@@ -910,9 +1236,7 @@ class TestProjectMethod(unittest.TestCase):
 
     def test_project_basic(self):
         """Test basic projection of points onto lines."""
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)  # Ignore geographic CRS warning
-            projected = self.roads.lr.project(self.points, buffer=1.0)
+        projected = self.roads.lr.project(self.points, buffer=1.0)
         
         # Check that all points were projected
         self.assertEqual(len(projected), 3)
@@ -933,15 +1257,11 @@ class TestProjectMethod(unittest.TestCase):
 
     def test_project_replace_false(self):
         """Test that replace=False raises error when columns exist."""
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            projected = self.roads.lr.project(self.points, buffer=1.0, replace=False)
+        projected = self.roads.lr.project(self.points, buffer=1.0, replace=False)
         
         # Try to project again with replace=False (should fail)
         with self.assertRaises(ValueError) as context:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", UserWarning)
-                self.roads.lr.project(projected, buffer=1.0, replace=False)
+            self.roads.lr.project(projected, buffer=1.0, replace=False)
         
         # Check that error mentions protected columns
         error_msg = str(context.exception)
@@ -950,17 +1270,15 @@ class TestProjectMethod(unittest.TestCase):
 
     def test_project_replace_true(self):
         """Test that replace=True successfully replaces existing columns."""
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            projected = self.roads.lr.project(self.points, buffer=1.0)
-            
-            # Modify the projected data
-            projected_modified = projected.copy()
-            projected_modified['route'] = 'FAKE_ROUTE'
-            projected_modified['milepost'] = 999.0
-            
-            # Re-project with replace=True
-            reprojected = self.roads.lr.project(projected_modified, buffer=1.0, replace=True)
+        projected = self.roads.lr.project(self.points, buffer=1.0)
+
+        # Modify the projected data
+        projected_modified = projected.copy()
+        projected_modified['route'] = 'FAKE_ROUTE'
+        projected_modified['milepost'] = 999.0
+
+        # Re-project with replace=True
+        reprojected = self.roads.lr.project(projected_modified, buffer=1.0, replace=True)
         
         # Verify columns were replaced
         self.assertNotIn('FAKE_ROUTE', reprojected['route'].values)
@@ -978,9 +1296,7 @@ class TestProjectMethod(unittest.TestCase):
             ]
         }, crs='EPSG:3857')
         
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            projected = self.roads.lr.project(points_with_far, buffer=1.0, dropna=False)
+        projected = self.roads.lr.project(points_with_far, buffer=1.0, dropna=False)
         
         # Should keep all 3 rows
         self.assertEqual(len(projected), 3)
@@ -1000,12 +1316,97 @@ class TestProjectMethod(unittest.TestCase):
             ]
         }, crs='EPSG:3857')
         
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            projected = self.roads.lr.project(points_with_far, buffer=1.0, dropna=True)
+        projected = self.roads.lr.project(points_with_far, buffer=1.0, dropna=True)
         
         # Should only have 2 rows (matched points)
         self.assertEqual(len(projected), 2)
+
+    def test_project_match_on_nearest(self):
+        """Test that match_on restricts projection to attribute matches."""
+        # Two overlapping routes with a point whose nearest event is the
+        # wrong route but whose known route is the correct, farther one.
+        roads = gpd.GeoDataFrame({
+            'route': ['A', 'B'],
+            'beg': [0.0, 0.0],
+            'end': [10.0, 10.0],
+            'geometry': [
+                LineString([(0, 0), (10, 0)]),
+                LineString([(0, 0.2), (10, 0.2)]),
+            ],
+        }, geometry='geometry', crs='EPSG:3857')
+        roads['geometry_m'] = [
+            LineStringM(LineString([(0, 0), (10, 0)]), m=[0.0, 10.0]),
+            LineStringM(LineString([(0, 0.2), (10, 0.2)]), m=[0.0, 10.0]),
+        ]
+        roads = roads.lr.set_lrs(
+            key_col=['route'], loc_col='milepost', beg_col='beg', end_col='end',
+            geom_col='geometry', geom_m_col='geometry_m', closed='left_mod')
+
+        points = gpd.GeoDataFrame({
+            'point_id': [1],
+            'known_route': ['B'],
+            'geometry': [Point(5, 0.05)],  # nearest to A, but known to be B
+        }, crs='EPSG:3857')
+
+        # Without match_on the point snaps to the nearer route A
+        unmatched = roads.lr.project(points, buffer=1.0)
+        # With match_on the point is forced onto its known route B
+        matched = roads.lr.project(
+            points, buffer=1.0, match_on={'route': 'known_route'})
+
+        self.assertEqual(unmatched.iloc[0]['route'], 'A')
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched.iloc[0]['route'], 'B')
+
+    def test_project_match_on_dropna(self):
+        """Test match_on keeps/drops points with no attribute match."""
+        points = gpd.GeoDataFrame({
+            'point_id': [1, 2],
+            'known_route': ['US-101', 'NOPE'],  # second has no matching route
+            'geometry': [Point(5, 0.05), Point(15, 0.02)],
+        }, crs='EPSG:3857')
+
+        kept = self.roads.lr.project(
+            points, buffer=1.0, match_on={'route': 'known_route'},
+            dropna=False)
+        dropped = self.roads.lr.project(
+            points, buffer=1.0, match_on={'route': 'known_route'},
+            dropna=True)
+
+        # dropna=False retains the unmatched point as a NaN row
+        self.assertEqual(len(kept), 2)
+        row = kept.loc[kept['point_id'] == 2].iloc[0]
+        self.assertTrue(pd.isna(row['route']))
+        # dropna=True removes the unmatched point
+        self.assertEqual(len(dropped), 1)
+        self.assertEqual(dropped.iloc[0]['route'], 'US-101')
+
+    def test_project_match_on_missing_value(self):
+        """Test match_on treats a missing match value as a non-match."""
+        # A missing (NaN) match value never equals any candidate, so the
+        # point fails to match and is handled like one with no candidate:
+        # dropped by default, retained with NaN LRS columns when dropna=False.
+        points = gpd.GeoDataFrame({
+            'point_id': [1, 2],
+            'known_route': ['US-101', np.nan],  # second has no match value
+            'geometry': [Point(5, 0.05), Point(5, 0.05)],
+        }, crs='EPSG:3857')
+
+        kept = self.roads.lr.project(
+            points, buffer=1.0, match_on={'route': 'known_route'},
+            dropna=False)
+        dropped = self.roads.lr.project(
+            points, buffer=1.0, match_on={'route': 'known_route'},
+            dropna=True)
+
+        # dropna=False retains the null-match point as a NaN row
+        self.assertEqual(len(kept), 2)
+        row = kept.loc[kept['point_id'] == 2].iloc[0]
+        self.assertTrue(pd.isna(row['route']))
+        # dropna=True drops it, leaving only the valid match
+        self.assertEqual(len(dropped), 1)
+        self.assertEqual(dropped.iloc[0]['point_id'], 1)
+        self.assertEqual(dropped.iloc[0]['route'], 'US-101')
 
 
 class TestIntegrateMethod(unittest.TestCase):
@@ -1451,6 +1852,14 @@ class TestAccessorStatePersistence(unittest.TestCase):
         # Returned df should have the LRS
         self.assertEqual(df_with_lrs.lr.lrs, self.lrs)
 
+    def test_attrs_are_json_serializable(self):
+        """Stored LRS attrs are JSON-safe (required by to_parquet/to_feather),
+        and round-trip through the accessor without losing information."""
+        import json
+        df = self.df.lr.set_lrs(self.lrs, inplace=False)
+        json.dumps(df.attrs)
+        self.assertEqual(df.lr.lrs, self.lrs)
+
 
 class TestChainCol(unittest.TestCase):
     """Test chain_col as a first-class LRS parameter."""
@@ -1687,6 +2096,60 @@ class TestChainCol(unittest.TestCase):
         chains = df.lr.get_chains(include_chain=True)
         # Route A chain 0 still has disjointed segments
         self.assertFalse(all(chains == 0))
+
+    # --- ignore_chain ---
+
+    def test_ignore_chain_excludes_present_chain(self):
+        """ignore_chain should drop chaining from grouping but keep the data."""
+        df = self.df.lr.set_lrs(
+            key_col=['route'], chain_col='chain',
+            beg_col='beg', end_col='end',
+            geom_col='geometry', geom_m_col='geometry_m',
+            closed='left_mod'
+        ).lr.add_chaining()
+        result = df.lr.ignore_chain()
+        self.assertEqual(result.lr.key_col, ['route'])
+        self.assertIsNone(result.lr.lrs.chain_col)
+        self.assertIn('chain', result.columns)
+        # Original DataFrame is unchanged
+        self.assertEqual(df.lr.key_col, ['route', 'chain'])
+
+    def test_ignore_chain_removes_explicit_chain_key(self):
+        """ignore_chain should also drop chain_col if listed in key_col."""
+        df = self.df.copy()
+        df['chain'] = [0, 0, 1, 0]
+        df = df.lr.set_lrs(
+            key_col=['route', 'chain'], chain_col='chain',
+            beg_col='beg', end_col='end',
+            geom_col='geometry', geom_m_col='geometry_m',
+            closed='left_mod'
+        )
+        self.assertEqual(df.lr.ignore_chain().lr.key_col, ['route'])
+
+    def test_ignore_chain_inplace(self):
+        """ignore_chain(inplace=True) should modify the DataFrame's LRS."""
+        df = self.df.lr.set_lrs(
+            key_col=['route'], chain_col='chain',
+            beg_col='beg', end_col='end',
+            geom_col='geometry', geom_m_col='geometry_m',
+            closed='left_mod'
+        ).lr.add_chaining()
+        self.assertIsNone(df.lr.ignore_chain(inplace=True))
+        self.assertEqual(df.lr.key_col, ['route'])
+
+    # --- generate_linear_events with existing chaining ---
+
+    def test_generate_linear_events_regenerates_with_existing_chain(self):
+        """Regenerating measures on chained data should recompute chains
+        across the base route rather than within existing chains."""
+        df = self.df.drop(columns=['beg', 'end', 'geometry_m'])
+        df = df.lr.set_lrs(key_col=['route'], geom_col='geometry')
+        first = df.lr.generate_linear_events()
+        self.assertEqual(first.lr.key_col, ['route', 'chain'])
+        second = first.lr.generate_linear_events(replace=True)
+        cols = ['route', 'chain', 'beg', 'end']
+        pd.testing.assert_frame_equal(second[cols], first[cols])
+        self.assertEqual(second['chain'].tolist(), [0, 0, 1, 0])
 
 
 class TestSetMonotonic(unittest.TestCase):

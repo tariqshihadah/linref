@@ -1,4 +1,5 @@
 from __future__ import annotations
+import functools
 import numpy as np
 import pandas as pd
 from linref.events import base
@@ -17,6 +18,7 @@ def _require_agg_data(func) -> callable:
     """
     Decorator for requiring aggregation data input.
     """
+    @functools.wraps(func)
     def wrapper(*args, **kwargs):
         data = kwargs.pop('data', None)
         if data is None:
@@ -30,6 +32,7 @@ def _get_selector_data_wrapper(func) -> callable:
     """
     Decorator for getting selector data.
     """
+    @functools.wraps(func)
     def wrapper(*args, **kwargs):
         axis = kwargs.get('axis', 1)
         data = kwargs.pop('data', None)
@@ -45,6 +48,7 @@ def _get_linestring_m_data_wrapper(func) -> callable:
     """
     Decorator for getting linestring M data.
     """
+    @functools.wraps(func)
     def wrapper(*args, **kwargs):
         axis = kwargs.get('axis', 1)
         data = kwargs.pop('data', None)
@@ -87,6 +91,7 @@ def _validate_agg_axis_wrapper(func) -> callable:
     """
     Decorator for validating aggregation axis input.
     """
+    @functools.wraps(func)
     def wrapper(*args, **kwargs):
         axis = kwargs.get('axis', 1)
         if axis not in {0, 1}:
@@ -98,6 +103,7 @@ def _validate_agg_2d_data_wrapper(func) -> callable:
     """
     Decorator for validating aggregation data input.
     """
+    @functools.wraps(func)
     def wrapper(*args, **kwargs):
         axis = kwargs.get('axis', 1)
         data = kwargs.pop('data', None)
@@ -140,6 +146,7 @@ def _validate_agg_1d_data_wrapper(func) -> callable:
     """
     Decorator for validating aggregation data input.
     """
+    @functools.wraps(func)
     def wrapper(*args, **kwargs):
         axis = kwargs.get('axis', 1)
         data = kwargs.pop('data', None)
@@ -182,6 +189,7 @@ def _squeeze_output_wrapper(func) -> callable:
     """
     Decorator for squeezing output arrays.
     """
+    @functools.wraps(func)
     def wrapper(*args, **kwargs):
         squeeze = kwargs.get('squeeze', True)
         arr = func(*args, **kwargs)
@@ -433,6 +441,8 @@ class EventsRelation(object):
         # Adjust kwargs for axis
         if not 'norm_by' in kwargs:
             kwargs['norm_by'] = 'right' if axis == 1 else 'left'
+        if 'normalize' not in kwargs:
+            kwargs['normalize'] = True
         if 'profile' not in kwargs:
             kwargs['profile'] = None
         if self.overlay_data is not None:
@@ -724,6 +734,18 @@ class EventsRelation(object):
     # ----------------------------------------------------------------------- #
     # Aggregation methods
     # ----------------------------------------------------------------------- #
+
+    def _length_weighted_kwargs(self, method, kwargs) -> dict:
+        """
+        Default overlay weights to absolute overlap lengths for aggregators 
+        that characterize each target event by the values along its length 
+        (e.g., mean and mode), unless normalization options are provided.
+        """
+        if method is None:
+            method = 'overlay' if (self.left.is_linear and self.right.is_linear) else 'intersect'
+        if method == 'overlay' and not {'normalize', 'norm_by', 'profile'} & kwargs.keys():
+            kwargs = {**kwargs, 'normalize': False}
+        return kwargs
 
     @_validate_agg_axis_wrapper
     def count(self, axis: int = 1, **kwargs) -> np.ndarray:
@@ -1120,8 +1142,9 @@ class EventsRelation(object):
         method : {'intersect', 'overlay'}, optional
             The method to use for the events relationship data being 
             aggregated. If 'overlay', the overlay data will be used, producing
-            a length-weighted mean. If 'intersect', the intersection data will
-            be used, producing a count-weighted mean.
+            a mean weighted by the length of overlap with each target event. 
+            If 'intersect', the intersection data will be used, producing a 
+            count-weighted mean.
             If not provided, the 'intersect' method will be used if point 
             events are being aggregated, otherwise the 'overlay' method will be
             used. If 'overlay' is selected but one or both event datasets are
@@ -1134,7 +1157,9 @@ class EventsRelation(object):
             Whether to squeeze the output array to a 1D array if possible.
         **kwargs
             Additional keyword arguments to pass to the intersection or overlay
-            methods if they have not been previously computed and cached.
+            methods if they have not been previously computed and cached. For
+            the overlay method, weights are unnormalized overlap lengths 
+            unless `normalize`, `norm_by`, or `profile` is provided.
 
         Returns
         -------
@@ -1147,6 +1172,7 @@ class EventsRelation(object):
             1D array if possible.
         """
         # Check for cached data
+        kwargs = self._length_weighted_kwargs(method, kwargs)
         arr = self._get_method_data(method, axis, **kwargs)
         
         # Perform aggregation
@@ -1194,8 +1220,10 @@ class EventsRelation(object):
         method : {'intersect', 'overlay'}, optional
             The method to use for the events relationship data being 
             aggregated. If 'overlay', the overlay data will be used, producing
-            a length-weighted mode. If 'intersect', the intersection data will
-            be used, producing a count-weighted mode.
+            a mode weighted by the length of overlap with each target event 
+            (i.e., the value covering the greatest length of each target 
+            event). If 'intersect', the intersection data will be used, 
+            producing a count-weighted mode.
             If not provided, the 'intersect' method will be used if point 
             events are being aggregated, otherwise the 'overlay' method will be
             used. If 'overlay' is selected but one or both event datasets are
@@ -1204,7 +1232,9 @@ class EventsRelation(object):
             Whether to squeeze the output array to a 1D array if possible.
         **kwargs
             Additional keyword arguments to pass to the intersection or overlay
-            methods if they have not been previously computed and cached.
+            methods if they have not been previously computed and cached. For
+            the overlay method, weights are unnormalized overlap lengths 
+            unless `normalize`, `norm_by`, or `profile` is provided.
 
         Returns
         -------
@@ -1217,6 +1247,7 @@ class EventsRelation(object):
             1D array if possible.
         """
         # Check for cached data
+        kwargs = self._length_weighted_kwargs(method, kwargs)
         arr = self._get_method_data(method, axis, **kwargs).tocsr() # Indexing requires CSR
         arr = arr if axis == 0 else arr.T
         
@@ -1267,12 +1298,12 @@ class EventsRelation(object):
             # Convert to CSC for efficient column access and find mode per column
             scores_csc = scores_sparse.tocsc()
             
-            # Initialize mode array with appropriate dtype and fill value
-            # For numeric types, use np.nan; for object/string types, use None
+            # Fill empties with np.nan (dtype=object holds strings) for a
+            # consistent null across numeric and object outputs.
             if np.issubdtype(unique.dtype, np.number):
                 mode = np.full(scores_sparse.shape[1], np.nan, dtype=float)
             else:
-                mode = np.full(scores_sparse.shape[1], None, dtype=object)
+                mode = np.full(scores_sparse.shape[1], np.nan, dtype=object)
             
             # Process only non-empty columns
             non_empty = scores_sum > 0
@@ -1818,6 +1849,20 @@ class EventsRelation(object):
 # Events relation core methods
 # -----------------------------------------------------------------------------
 
+def _valid_group_mask(groups: np.ndarray) -> np.ndarray:
+    """
+    Return a boolean mask of events whose group key is fully non-null. Handles
+    both plain arrays and structured/record arrays (multi-column keys), where
+    an event is invalid if any key field is null.
+    """
+    if groups.dtype.names is not None:
+        mask = np.ones(len(groups), dtype=bool)
+        for name in groups.dtype.names:
+            mask &= ~pd.isnull(groups[name])
+        return mask
+    return ~pd.isnull(groups)
+
+
 def _grouped_operation_wrapper(func) -> callable:
     """
     Decorator for wrapping functions that operate on grouped data.
@@ -1825,6 +1870,7 @@ def _grouped_operation_wrapper(func) -> callable:
     Performance optimization: Uses sorted group iteration with boundary lookups
     instead of repeated np.isin calls for significant speedup without memory overhead.
     """
+    @functools.wraps(func)
     def wrapper(left, right, *args, **kwargs):
         # Validate inputs
         if not isinstance(left, base.EventsData) or not isinstance(right, base.EventsData):
@@ -1838,6 +1884,34 @@ def _grouped_operation_wrapper(func) -> callable:
             # Return group-less operation
             return func(left, right, *args, **kwargs)
         else:
+            # Exclude events with null group keys: they belong to no group and
+            # so have no intersection/overlap. We compute on the null-free
+            # subset and scatter results back, leaving their rows/columns empty.
+            # Skipped entirely when no nulls are present (common case).
+            left_valid = _valid_group_mask(left.groups)
+            right_valid = _valid_group_mask(right.groups)
+            if not (left_valid.all() and right_valid.all()):
+                # Original positions of valid events, used to scatter results.
+                left_map = np.flatnonzero(left_valid)
+                right_map = np.flatnonzero(right_valid)
+                if left_map.size == 0 or right_map.size == 0:
+                    # One side is entirely null -> no possible relations.
+                    sub = sp.coo_matrix((left_map.size, right_map.size))
+                else:
+                    # Recurse on the null-free subset. On re-entry both sides
+                    # are valid, so this branch is skipped and the normal
+                    # computation below runs in full (one-level recursion).
+                    sub = sp.coo_matrix(wrapper(
+                        left.select(left_valid, inplace=False),
+                        right.select(right_valid, inplace=False),
+                        *args, grouped=True, **kwargs
+                    ))
+                # Remap compacted (row, col) back to original positions.
+                return sp.csr_matrix(
+                    (sub.data, (left_map[sub.row], right_map[sub.col])),
+                    shape=(left.num_events, right.num_events)
+                )
+
             # Sort both datasets and get group boundaries
             # This avoids repeated np.isin calls while keeping memory usage low
             left_sorted = left.reset_index().sort_standard(inplace=False)
@@ -1922,6 +1996,7 @@ def _chunked_operation_wrapper(func) -> callable:
     """
     Decorator for wrapping functions that operate on chunks of data.
     """
+    @functools.wraps(func)
     def wrapper(left, right, *args, **kwargs):
         # Validate chunksize
         chunksize = kwargs.pop('chunksize', None)

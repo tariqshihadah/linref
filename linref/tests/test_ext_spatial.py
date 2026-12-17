@@ -4,6 +4,7 @@ import pandas as pd
 import geopandas as gpd
 from shapely.geometry import LineString, Point
 import linref
+from linref.errors import LRSConfigurationError
 from linref.ext.spatial import generate_intersection_pairs, generate_intersection_nodes
 
 
@@ -103,6 +104,52 @@ class TestGenerateIntersectionPairs(unittest.TestCase):
         """Nonexistent column raises ValueError."""
         with self.assertRaises(ValueError):
             generate_intersection_pairs(self.gdf, exclude_groups='bad_col')
+
+    def test_match_groups(self):
+        """match_groups keeps only pairs sharing the same value."""
+        gdf = self.gdf.copy()
+        # A1 and B1 cross at (5,0) but on different levels; A2 and B2 match
+        gdf['level'] = [0, 0, 1, 0]
+        intersections, index_left, index_right = generate_intersection_pairs(
+            gdf, match_groups='level'
+        )
+        # A1×A2 (both 0, touch), A2×B2 (both 0, cross) kept; A1×B1 dropped
+        self.assertEqual(len(intersections), 2)
+        self.assertEqual(list(intersections), [Point(10, 0), Point(15, 0)])
+
+    def test_match_groups_multiple_columns(self):
+        """match_groups with multiple columns requires all to match."""
+        gdf = self.gdf.copy()
+        gdf['level'] = [0, 0, 0, 0]
+        gdf['deck'] = ['x', 'x', 'y', 'x']
+        intersections, _, _ = generate_intersection_pairs(
+            gdf, match_groups=['level', 'deck']
+        )
+        # A1×B1 dropped (deck differs); A1×A2 and A2×B2 kept
+        self.assertEqual(len(intersections), 2)
+
+    def test_match_groups_with_exclude_groups(self):
+        """match_groups and exclude_groups compose together."""
+        gdf = self.gdf.copy()
+        gdf['level'] = [0, 0, 1, 0]
+        intersections, _, _ = generate_intersection_pairs(
+            gdf, exclude_groups='route_id', match_groups='level'
+        )
+        # A1×A2 excluded (same route); A1×B1 dropped (level); A2×B2 kept
+        self.assertEqual(len(intersections), 1)
+        self.assertEqual(list(intersections), [Point(15, 0)])
+
+    def test_match_groups_missing_column_raises(self):
+        """Nonexistent match_groups column raises ValueError."""
+        with self.assertRaises(ValueError):
+            generate_intersection_pairs(self.gdf, match_groups='bad_col')
+
+    def test_match_groups_null_values_raise(self):
+        """Null values in match_groups columns raise ValueError."""
+        gdf = self.gdf.copy()
+        gdf['level'] = [0, None, 1, 0]
+        with self.assertRaises(ValueError):
+            generate_intersection_pairs(gdf, match_groups='level')
 
     def test_invalid_input_raises(self):
         """Non-GeoDataFrame input raises TypeError."""
@@ -386,6 +433,89 @@ class TestLRSAccessorGenerateIntersections(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertIn(result['route_id'].iloc[0], {'A', 'B'})
         self.assertAlmostEqual(result['beg'].iloc[0], 5.0)
+
+
+class TestLRSAccessorParallelProjectHausdorff(unittest.TestCase):
+    """Test the LRS_Accessor.parallel_project_hausdorff method."""
+
+    def setUp(self):
+        """Create a target GeoDataFrame with M-enabled geometries."""
+        from linref.geometry import LineStringM
+        self.target = gpd.GeoDataFrame(
+            {
+                'route_id': ['A', 'B'],
+                'beg': [0.0, 0.0],
+                'end': [10.0, 10.0],
+                'geometry': [
+                    LineString([(0, 0), (10, 0)]),
+                    LineString([(0, 5), (10, 5)]),
+                ],
+                'geometry_m': [
+                    LineStringM(LineString([(0, 0), (10, 0)]), m=[0.0, 10.0]),
+                    LineStringM(LineString([(0, 5), (10, 5)]), m=[0.0, 10.0]),
+                ],
+            },
+            crs='EPSG:3857',
+        )
+        self.target.lr.set_lrs(
+            key_col='route_id', beg_col='beg', end_col='end',
+            geom_col='geometry', geom_m_col='geometry_m', inplace=True,
+        )
+        self.projected = gpd.GeoDataFrame(
+            {
+                'segment_id': ['X', 'Y'],
+                'geometry': [
+                    LineString([(2, 0.1), (6, 0.1)]),   # matches route A
+                    LineString([(3, 5.1), (7, 5.1)]),   # matches route B
+                ],
+            },
+            crs='EPSG:3857',
+        )
+
+    def test_matches_standalone_function(self):
+        """Accessor method result equals the standalone function result."""
+        from linref.ext.spatial import parallel_project_hausdorff
+        via_method = self.target.lr.parallel_project_hausdorff(
+            self.projected, buffer=2,
+        )
+        via_function = parallel_project_hausdorff(
+            self.target, self.projected, buffer=2,
+        )
+        pd.testing.assert_frame_equal(via_method, via_function)
+
+    def test_projects_lrs_columns(self):
+        """Result contains the target's LRS columns with correct matches."""
+        result = self.target.lr.parallel_project_hausdorff(
+            self.projected, buffer=2,
+        )
+        self.assertIn('route_id', result.columns)
+        self.assertIn('beg', result.columns)
+        self.assertIn('end', result.columns)
+        result = result.set_index('segment_id')
+        self.assertEqual(result.loc['X', 'route_id'], 'A')
+        self.assertEqual(result.loc['Y', 'route_id'], 'B')
+        self.assertAlmostEqual(result.loc['X', 'beg'], 2.0)
+        self.assertAlmostEqual(result.loc['X', 'end'], 6.0)
+
+    def test_requires_spatial_m_lrs(self):
+        """Method raises when the LRS lacks M-enabled geometries."""
+        gdf = gpd.GeoDataFrame(
+            {
+                'route_id': ['A'],
+                'beg': [0.0],
+                'end': [10.0],
+                'geometry': [LineString([(0, 0), (10, 0)])],
+            },
+            crs='EPSG:3857',
+        )
+        gdf.lr.set_lrs(
+            key_col='route_id', beg_col='beg', end_col='end',
+            geom_col='geometry', inplace=True,
+        )
+        with self.assertRaisesRegex(
+            LRSConfigurationError,
+            'parallel_project_hausdorff.*M-enabled geometries'):
+            gdf.lr.parallel_project_hausdorff(self.projected, buffer=2)
 
 
 # Run tests

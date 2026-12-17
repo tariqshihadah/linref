@@ -13,11 +13,10 @@ from scipy import sparse as sp
 from scipy.sparse.csgraph import connected_components as _connected_components
 from linref.utility.utility import label_list_or_none
 from linref.events.base import EventsData
-from linref.events.utility import _method_require
 from linref.events import modify, relate, integration
 from linref import geometry
-from linref.errors import LRSConfigurationError, LRSCompatibilityError, GeometryTopologyError, GeometryMeasureError
-from linref.ext.validation import _method_deprecates_geometry
+from linref.errors import LRSConfigurationError, LRSCompatibilityError, GeometryTopologyError, GeometryMeasureError, GeometryScaleWarning
+from linref.ext.validation import _method_deprecates_geometry, _validate_lrs
 from linref.ext.lrs import LRS
 from linref.options import options, set_default_lrs
 
@@ -167,16 +166,19 @@ class LRS_Accessor(object):
     @property
     def lrs(self) -> LRS:
         """
-        The LRS object currently set for the DataFrame.
-        State is stored in df.attrs for pandas >= 3.0 compatibility.
+        The LRS object currently set for the DataFrame. Stored in df.attrs as
+        a JSON-safe params dict and reconstructed into an `LRS` instance here.
         """
-        return self._df.attrs.get(_LINREF_LRS_KEY)
+        stored = self._df.attrs.get(_LINREF_LRS_KEY)
+        if stored is None:
+            return None
+        return LRS(**stored)
     
     @lrs.setter
     def lrs(self, lrs) -> None:
         if lrs is not None and not isinstance(lrs, LRS):
             raise ValueError("Input LRS object must be of type `LRS`.")
-        self._df.attrs[_LINREF_LRS_KEY] = lrs
+        self._df.attrs[_LINREF_LRS_KEY] = None if lrs is None else lrs.params
 
     @property
     def is_lrs_set(self) -> bool:
@@ -413,14 +415,9 @@ class LRS_Accessor(object):
     @property
     def is_grouped(self) -> bool:
         """
-        Return whether the active LRS is grouped and the key columns are 
-        present in the dataframe.
+        Return whether the active LRS has valid group columns.
         """
-        if len(self.key_col) == 0:
-            return False
-        else:
-            # Check for presence of key columns in the dataframe
-            return all([key in self._df.columns for key in self.key_col])
+        return self.validate_grouped(errors='ignore')
     
     @property
     def missing_key_cols(self) -> list[str]:
@@ -436,61 +433,37 @@ class LRS_Accessor(object):
     @property
     def is_linear(self) -> bool:
         """
-        Return whether the active LRS is linear and the begin and end columns
-        are present in the dataframe.
+        Return whether the active LRS has valid linear measure columns.
         """
-        if not self.lrs.is_linear:
-            return False
-        else:
-            # Check for presence of begin and end columns in the dataframe
-            return all([col in self._df.columns for col in [self.beg_col, self.end_col]])
+        return self.validate_linear(errors='ignore')
     
     @property
     def is_point(self) -> bool:
         """
-        Return whether the active LRS is point-based and the location column is
-        present in the dataframe.
+        Return whether the active LRS has valid point event data.
         """
-        if self.is_linear or not self.lrs.is_located:
-            return False
-        # Check for presence of location column in the dataframe
-        return self.loc_col in self._df.columns
+        return self.validate_point(errors='ignore')
     
     @property
     def is_located(self) -> bool:
         """
-        Return whether the active LRS is located and the location column is 
-        present in the dataframe.
+        Return whether the active LRS has a valid location measure column.
         """
-        if not self.lrs.is_located:
-            return False
-        else:
-            # Check for presence of location column in the dataframe
-            return self.loc_col in self._df.columns
+        return self.validate_located(errors='ignore')
     
     @property
     def is_spatial(self) -> bool:
         """
-        Return whether the active LRS is spatial and the geometry column is 
-        present in the dataframe.
+        Return whether the active LRS has valid Shapely geometry data.
         """
-        if not self.lrs.is_spatial:
-            return False
-        else:
-            # Check for presence of geometry column in the dataframe
-            return self.geom_col in self._df.columns
+        return self.validate_spatial(errors='ignore')
         
     @property
     def is_spatial_m(self) -> bool:
         """
-        Return whether the active LRS is spatial and the geometry column is 
-        present in the dataframe.
+        Return whether the active LRS has valid M-enabled geometry data.
         """
-        if not self.lrs.is_spatial_m:
-            return False
-        else:
-            # Check for presence of geometry column in the dataframe
-            return self.geom_m_col in self._df.columns
+        return self.validate_spatial_m(errors='ignore')
         
     @property
     def is_lrs_grouped(self) -> bool:
@@ -551,12 +524,9 @@ class LRS_Accessor(object):
     @property
     def is_chained(self) -> bool:
         """
-        Return whether the active LRS has a chain column defined and the 
-        chain column is present in the dataframe.
+        Return whether the optional configured chain column is valid.
         """
-        if not self.lrs.is_chained:
-            return False
-        return self.lrs.chain_col in self._df.columns
+        return self.validate_chained(errors='ignore')
 
     @property
     def is_geometrically_contiguous(self) -> bool:
@@ -592,7 +562,38 @@ class LRS_Accessor(object):
         to not self.is_contiguous.
         """
         return not self.is_contiguous
-    
+
+    @property
+    def geometry_scale(self) -> np.ndarray | None:
+        """
+        Return each event's geometry scale as an array: the ratio of its 
+        measure length (``end - beg``) to its geometry length. A healthy event 
+        has a finite, positive scale; boundary values flag a mismatch: ``0`` is 
+        a collapsed event (zero measure length), ``inf`` is invalid geometry 
+        (zero-length or empty geometry), and ``NaN`` is degenerate (both zero). 
+        Returns None if the LRS is not both linear and spatial.
+        """
+        if not self.is_linear or not self.is_spatial:
+            return None
+        geom_lengths = shapely.length(self.geoms)
+        # Boundary values (inf, nan) are meaningful signals, not errors
+        with np.errstate(divide='ignore', invalid='ignore'):
+            return self.event_lengths / geom_lengths
+
+    @property
+    def invalid_geometry_scale(self) -> pd.Series | None:
+        """
+        Return a boolean Series flagging events whose geometry scale is not 
+        finite and positive, signaling a mismatch between an event's measure 
+        length and its geometry length. Returns None if the LRS is not both 
+        linear and spatial.
+        """
+        scale = self.geometry_scale
+        if scale is None:
+            return None
+        invalid = ~((scale > 0) & np.isfinite(scale))
+        return pd.Series(invalid, index=self.index)
+
     @property
     def valid_events(self) -> pd.Series:
         """
@@ -643,6 +644,489 @@ class LRS_Accessor(object):
         """
         return self.lrs.study(self._df)
 
+    @staticmethod
+    def _validation_error(
+        message: str,
+        errors: str,
+        error_type: type[Exception] = LRSConfigurationError,
+    ) -> bool:
+        """Apply the requested failure behavior for a validation check.
+
+        Parameters
+        ----------
+        message : str
+            Description of the failed validation check.
+        errors : {'raise', 'ignore'}
+            Whether to raise ``error_type`` or return ``False`` when the check
+            fails.
+        error_type : type[Exception], default LRSConfigurationError
+            Exception class to raise when ``errors='raise'``.
+
+        Returns
+        -------
+        bool
+            ``False`` when ``errors='ignore'`` and validation fails.
+
+        Raises
+        ------
+        ValueError
+            If ``errors`` is not ``'raise'`` or ``'ignore'``.
+        Exception
+            The supplied ``error_type`` when ``errors='raise'``.
+        """
+        if errors not in {'raise', 'ignore'}:
+            raise ValueError("`errors` must be either 'raise' or 'ignore'.")
+        if errors == 'raise':
+            raise error_type(message)
+        return False
+
+    def validate_grouped(
+        self,
+        complete: bool = False,
+        check_type: bool = True,
+        errors: str = 'raise',
+    ) -> bool:
+        """Validate the group columns configured by the LRS.
+
+        All configured key columns must exist in the DataFrame. Group column
+        dtypes are not restricted because valid keys may be strings, numbers,
+        categoricals, dates, or other scalar values supported by downstream
+        grouping operations.
+
+        Parameters
+        ----------
+        complete : bool, default False
+            If True, also require every configured group column to be free of
+            null values.
+        check_type : bool, default True
+            Included for consistency with the other component validators. No
+            group dtype is enforced, so this option does not change the check.
+        errors : {'raise', 'ignore'}, default 'raise'
+            Whether invalid data raises ``LRSConfigurationError`` or returns
+            ``False``.
+
+        Returns
+        -------
+        bool
+            True when all requested checks pass; otherwise False when
+            ``errors='ignore'``.
+
+        Raises
+        ------
+        LRSConfigurationError
+            If group columns are not configured, are missing, or fail the
+            requested completeness check and ``errors='raise'``.
+        ValueError
+            If ``errors`` is not ``'raise'`` or ``'ignore'``.
+        """
+        if not self.lrs.is_grouped:
+            return self._validation_error(
+                "Group columns are not configured in the LRS.", errors)
+        missing = [column for column in self.key_col if column not in self.df]
+        if missing:
+            return self._validation_error(
+                f"LRS group columns are missing: {missing}.", errors)
+        if complete:
+            null_columns = [
+                column for column in self.key_col
+                if self.df[column].isna().any()
+            ]
+            if null_columns:
+                return self._validation_error(
+                    f"LRS group columns contain null values: {null_columns}.",
+                    errors,
+                )
+        return True
+
+    def validate_located(
+        self,
+        complete: bool = False,
+        check_type: bool = True,
+        errors: str = 'raise',
+    ) -> bool:
+        """Validate the configured location measure column.
+
+        Parameters
+        ----------
+        complete : bool, default False
+            If True, also require the location column to contain no null
+            values.
+        check_type : bool, default True
+            If True, require a numeric pandas dtype. Boolean columns are not
+            accepted as numeric measures. If False, only configuration and
+            column presence are checked, plus ``complete`` when requested.
+        errors : {'raise', 'ignore'}, default 'raise'
+            Whether invalid data raises ``LRSConfigurationError`` or returns
+            ``False``.
+
+        Returns
+        -------
+        bool
+            True when all requested checks pass; otherwise False when
+            ``errors='ignore'``.
+
+        Raises
+        ------
+        LRSConfigurationError
+            If the location measure is unconfigured, missing, non-numeric, or
+            incomplete and ``errors='raise'``.
+        ValueError
+            If ``errors`` is not ``'raise'`` or ``'ignore'``.
+        """
+        if not self.lrs.is_located:
+            return self._validation_error(
+                "A location measure column is not configured in the LRS.", errors)
+        if self.loc_col not in self.df:
+            return self._validation_error(
+                f"LRS location measure column '{self.loc_col}' is missing.", errors)
+        dtype = self.df[self.loc_col].dtype
+        if (check_type
+                and (not pd.api.types.is_numeric_dtype(dtype)
+                     or pd.api.types.is_bool_dtype(dtype))):
+            return self._validation_error(
+                f"LRS location measure column '{self.loc_col}' must have a "
+                f"numeric dtype; received {dtype}.", errors,
+            )
+        if complete and self.df[self.loc_col].isna().any():
+            return self._validation_error(
+                f"LRS location measure column '{self.loc_col}' contains null values.",
+                errors,
+            )
+        return True
+
+    def validate_point(
+        self,
+        complete: bool = False,
+        check_type: bool = True,
+        errors: str = 'raise',
+    ) -> bool:
+        """Validate a point-event LRS and its location measure.
+
+        This requires the LRS to define a location column without begin/end
+        columns, then applies the same presence, dtype, and optional
+        completeness checks as :meth:`validate_located`.
+
+        Parameters
+        ----------
+        complete : bool, default False
+            If True, require all location values to be non-null.
+        check_type : bool, default True
+            If True, require a numeric, non-Boolean location dtype.
+        errors : {'raise', 'ignore'}, default 'raise'
+            Whether invalid data raises ``LRSConfigurationError`` or returns
+            ``False``.
+
+        Returns
+        -------
+        bool
+            True when all requested checks pass; otherwise False when
+            ``errors='ignore'``.
+
+        Raises
+        ------
+        LRSConfigurationError
+            If point events are not configured or the location column fails
+            validation and ``errors='raise'``.
+        ValueError
+            If ``errors`` is not ``'raise'`` or ``'ignore'``.
+        """
+        if not self.lrs.is_point:
+            return self._validation_error(
+                "Point events are not configured in the LRS.", errors)
+        return self.validate_located(
+            complete=complete, check_type=check_type, errors=errors)
+
+    def validate_linear(
+        self,
+        complete: bool = False,
+        check_type: bool = True,
+        errors: str = 'raise',
+    ) -> bool:
+        """Validate the configured begin and end measure columns.
+
+        Parameters
+        ----------
+        complete : bool, default False
+            If True, also require both measure columns to contain no null
+            values. This does not check ordering or finite values.
+        check_type : bool, default True
+            If True, require both columns to have numeric pandas dtypes.
+            Boolean columns are not accepted as numeric measures. If False,
+            only configuration and column presence are checked, plus
+            ``complete`` when requested.
+        errors : {'raise', 'ignore'}, default 'raise'
+            Whether invalid data raises ``LRSConfigurationError`` or returns
+            ``False``.
+
+        Returns
+        -------
+        bool
+            True when all requested checks pass; otherwise False when
+            ``errors='ignore'``.
+
+        Raises
+        ------
+        LRSConfigurationError
+            If begin/end measures are unconfigured, missing, non-numeric, or
+            incomplete and ``errors='raise'``.
+        ValueError
+            If ``errors`` is not ``'raise'`` or ``'ignore'``.
+        """
+        if not self.lrs.is_linear:
+            return self._validation_error(
+                "Begin and end measure columns are not configured in the LRS.",
+                errors,
+            )
+        columns = [self.beg_col, self.end_col]
+        missing = [column for column in columns if column not in self.df]
+        if missing:
+            return self._validation_error(
+                f"LRS linear measure columns are missing: {missing}.", errors)
+        invalid = [
+            column for column in columns
+            if (not pd.api.types.is_numeric_dtype(self.df[column].dtype)
+                or pd.api.types.is_bool_dtype(self.df[column].dtype))
+        ] if check_type else []
+        if invalid:
+            dtypes = {column: str(self.df[column].dtype) for column in invalid}
+            return self._validation_error(
+                f"LRS linear measure columns must have numeric dtypes: {dtypes}.",
+                errors,
+            )
+        if complete and self.df[columns].isna().any().any():
+            return self._validation_error(
+                "LRS linear measure columns contain null values.", errors)
+        return True
+
+    def validate_spatial(
+        self,
+        complete: bool = False,
+        check_type: bool = True,
+        errors: str = 'raise',
+    ) -> bool:
+        """Validate the configured Shapely geometry column.
+
+        Parameters
+        ----------
+        complete : bool, default False
+            If True, also reject empty geometries. Missing or non-Shapely
+            values fail the type check when ``check_type=True``.
+        check_type : bool, default True
+            If True, require every value to be a Shapely geometry. If False,
+            only configuration and column presence are checked, plus
+            ``complete`` when requested.
+        errors : {'raise', 'ignore'}, default 'raise'
+            Whether invalid data raises ``LRSConfigurationError`` or returns
+            ``False``.
+
+        Returns
+        -------
+        bool
+            True when all requested checks pass; otherwise False when
+            ``errors='ignore'``.
+
+        Raises
+        ------
+        LRSConfigurationError
+            If the geometry is unconfigured, missing, contains non-Shapely
+            values or empty geometries under the requested checks, and
+            ``errors='raise'``.
+        ValueError
+            If ``errors`` is not ``'raise'`` or ``'ignore'``.
+        """
+        if not self.lrs.is_spatial:
+            return self._validation_error(
+                "A geometry column is not configured in the LRS.", errors)
+        if self.geom_col not in self.df:
+            return self._validation_error(
+                f"LRS geometry column '{self.geom_col}' is missing.", errors)
+        values = self.df[self.geom_col].to_numpy()
+        if check_type:
+            invalid = ~shapely.is_geometry(values)
+            if invalid.any():
+                return self._validation_error(
+                    f"LRS geometry column '{self.geom_col}' contains "
+                    f"{int(invalid.sum())} non-Shapely value(s).", errors,
+                )
+        if complete and shapely.is_empty(values).any():
+            return self._validation_error(
+                f"LRS geometry column '{self.geom_col}' contains empty geometries.",
+                errors,
+            )
+        return True
+
+    def validate_spatial_m(
+        self,
+        complete: bool = False,
+        bounds: bool = False,
+        geometry: bool = False,
+        rtol: float = 1e-5,
+        atol: float = 1e-8,
+        check_type: bool = True,
+        errors: str = 'raise',
+    ) -> bool:
+        """Validate the configured M-geometry column.
+
+        Every value must be a :class:`~linref.geometry.LineStringM` with M
+        values when ``check_type=True``. Optional checks can compare each
+        object's M bounds with the LRS begin/end measures and compare its
+        underlying Shapely geometry with the configured geometry column.
+
+        Parameters
+        ----------
+        complete : bool, default False
+            If True, require at least one M-geometry value and apply the
+            completeness checks of any components requested by ``bounds`` or
+            ``geometry``. M-geometry values themselves must always be parsed
+            and contain M values when ``check_type=True``.
+        bounds : bool, default False
+            If True, require linear measures and compare each M-geometry's
+            begin/end M values to the DataFrame's begin/end columns using
+            ``numpy.isclose``.
+        geometry : bool, default False
+            If True, require a Shapely geometry column and compare its values
+            with the reduced geometries from the M objects using exact
+            coordinate equality within ``atol``.
+        rtol : float, default 1e-5
+            Relative tolerance for the M-bound comparisons. Only used when
+            ``bounds=True``.
+        atol : float, default 1e-8
+            Absolute tolerance for M-bound comparisons and geometry equality.
+        check_type : bool, default True
+            If True, require every value to be a parsed ``LineStringM`` with
+            M values. If False, only configuration and column presence are
+            checked unless ``bounds`` or ``geometry`` is requested; those
+            comparisons require parsed ``LineStringM`` values.
+        errors : {'raise', 'ignore'}, default 'raise'
+            Whether invalid data raises an LRS validation error or returns
+            ``False``.
+
+        Returns
+        -------
+        bool
+            True when all requested checks pass; otherwise False when
+            ``errors='ignore'``.
+
+        Raises
+        ------
+        LRSConfigurationError
+            If the M-geometry component or any required dependent component is
+            unconfigured, missing, or invalid, and ``errors='raise'``.
+        GeometryMeasureError
+            If requested M bounds or underlying geometries do not match.
+        ValueError
+            If ``errors`` is not ``'raise'`` or ``'ignore'``.
+        """
+        if not self.lrs.is_spatial_m:
+            return self._validation_error(
+                "An M-geometry column is not configured in the LRS.", errors)
+        if self.geom_m_col not in self.df:
+            return self._validation_error(
+                f"LRS M-geometry column '{self.geom_m_col}' is missing.", errors)
+        values = self.df[self.geom_m_col].to_numpy()
+        if check_type:
+            from linref.geometry import LineStringM
+            invalid = np.array([
+                not isinstance(value, LineStringM) or value.m is None
+                for value in values
+            ])
+            if invalid.any():
+                return self._validation_error(
+                    f"LRS M-geometry column '{self.geom_m_col}' contains "
+                    f"{int(invalid.sum())} value(s) that are not parsed "
+                    "LineStringM objects with M values. Use `parse_geom_m_wkt()` "
+                    "for WKT strings.", errors,
+                )
+        if complete and len(values) == 0:
+            return self._validation_error(
+                f"LRS M-geometry column '{self.geom_m_col}' is empty.", errors)
+        if (bounds or geometry) and not check_type:
+            if not self.validate_spatial_m(check_type=True, errors=errors):
+                return False
+        if bounds:
+            if not self.validate_linear(
+                    complete=complete, check_type=check_type, errors=errors):
+                return False
+            matches = (
+                np.isclose(
+                    [value.beg_m for value in values], self.begs,
+                    rtol=rtol, atol=atol,
+                )
+                & np.isclose(
+                    [value.end_m for value in values], self.ends,
+                    rtol=rtol, atol=atol,
+                )
+            )
+            if not matches.all():
+                return self._validation_error(
+                    "M-geometry bounds do not match LRS begin/end measures "
+                    f"for {int((~matches).sum())} row(s).", errors,
+                    GeometryMeasureError,
+                )
+        if geometry:
+            if not self.validate_spatial(
+                    complete=complete, check_type=check_type, errors=errors):
+                return False
+            matches = shapely.equals_exact(
+                self.geoms, self.geoms_m_reduced, tolerance=atol)
+            if not matches.all():
+                return self._validation_error(
+                    "M-geometries do not match LRS geometry values for "
+                    f"{int((~matches).sum())} row(s).", errors,
+                    GeometryMeasureError,
+                )
+        return True
+
+    def validate_chained(
+        self,
+        complete: bool = False,
+        check_type: bool = True,
+        errors: str = 'raise',
+    ) -> bool:
+        """Validate the optional chain column configured by the LRS.
+
+        Chaining is optional. This validator is only applicable when the LRS
+        defines ``chain_col``; it is not required for ordinary grouped or
+        linear operations.
+
+        Parameters
+        ----------
+        complete : bool, default False
+            If True, also require the chain column to contain no null values.
+        check_type : bool, default True
+            Included for consistency with the other component validators.
+            Chain values act as grouping identifiers, so no specific dtype is
+            required. This option does not change the check.
+        errors : {'raise', 'ignore'}, default 'raise'
+            Whether invalid data raises ``LRSConfigurationError`` or returns
+            ``False``.
+
+        Returns
+        -------
+        bool
+            True when all requested checks pass; otherwise False when
+            ``errors='ignore'``.
+
+        Raises
+        ------
+        LRSConfigurationError
+            If chaining is not configured, the chain column is missing,
+            or incomplete under the requested checks and ``errors='raise'``.
+        ValueError
+            If ``errors`` is not ``'raise'`` or ``'ignore'``.
+        """
+        if not self.lrs.is_chained:
+            return self._validation_error(
+                "A chain column is not configured in the LRS.", errors)
+        column = self.lrs.chain_col
+        if column not in self.df:
+            return self._validation_error(
+                f"LRS chain column '{column}' is missing.", errors)
+        if complete and self.df[column].isna().any():
+            return self._validation_error(
+                f"LRS chain column '{column}' contains null values.", errors)
+        return True
+
     @property
     def events(self) -> EventsData:
         """
@@ -686,7 +1170,16 @@ class LRS_Accessor(object):
                     f"columns. Received {len(other.lr.lrs.key_col)} "
                     f"columns, but expected {len(self.lrs.key_col)}."
                 )
-            
+            # Known limitation (GH #53): key column names must currently match
+            if list(self.lrs.key_col) != list(other.lr.lrs.key_col):
+                raise LRSCompatibilityError(
+                    "LRS of other DataFrame has different key column names. "
+                    f"Received {list(other.lr.lrs.key_col)}, but expected "
+                    f"{list(self.lrs.key_col)}. Key column names must "
+                    "currently be identical between DataFrames for this "
+                    "operation; rename the key columns in one DataFrame "
+                    "to match the other (known issue, see linref GH #53)."
+                )
             if self.events.groups.dtype != other.lr.events.groups.dtype:
                 raise LRSCompatibilityError("LRS of other DataFrame has different key column data types.")
         return other
@@ -913,6 +1406,41 @@ class LRS_Accessor(object):
         df.lr.lrs = lrs
         return None if inplace else df
 
+    def ignore_chain(self, inplace: bool = False) -> pd.DataFrame | None:
+        """
+        Disable chaining on the DataFrame so that subsequent operations group 
+        events by the base LRS key columns only. The chain column, if present, 
+        is retained in the DataFrame as a regular, non-key data column. This 
+        is a convenience for ``modify_lrs(chain_col=None)`` which also removes 
+        the chain column from the LRS key columns if it is listed there 
+        explicitly.
+
+        To restore chaining on a result, use ``modify_lrs(chain_col=...)`` or 
+        recompute chains with ``add_chaining``.
+
+        Parameters
+        ----------
+        inplace : bool, default False
+            Whether to apply changes to the DataFrame in place.
+
+        Returns
+        -------
+        df : DataFrame
+            A copy of the current DataFrame with chaining disabled, or None if 
+            ``inplace=True``.
+
+        Examples
+        --------
+        >>> dissolved = df.lr.ignore_chain().lr.dissolve()
+        """
+        df = self.df if inplace else self.df.copy()
+        lrs = self.lrs.copy(deep=True)
+        if lrs.chain_col is not None:
+            lrs.remove_key(lrs.chain_col, errors='ignore', inplace=True)
+            lrs.chain_col = None
+        df.lr.lrs = lrs
+        return None if inplace else df
+
     def clear_lrs(self, inplace: bool = False) -> None:
         """
         Clear the LRS object from the DataFrame. Applies a new empty LRS object
@@ -928,7 +1456,7 @@ class LRS_Accessor(object):
         df.lr.lrs = LRS()
         return None if inplace else df
     
-    @_method_require(is_linear=True)
+    @_validate_lrs('linear')
     def set_monotonic(self, reverse_geom: bool = True, inplace: bool = False) -> pd.DataFrame | None:
         """
         Ensure that linear events in the DataFrame are monotonic according to
@@ -1035,7 +1563,7 @@ class LRS_Accessor(object):
             df.lr.set_lrs(new_lrs, inplace=True)
         return None if inplace else df
 
-    @_method_require(is_grouped=True)
+    @_validate_lrs('grouped')
     def iter_groups(self) -> Iterator[tuple]:
         """
         Iterate over unique event groups in the dataframe based on the 
@@ -1050,7 +1578,7 @@ class LRS_Accessor(object):
         for group, index in self.events.iter_group_indices():
             yield group, self.df.loc[index]
 
-    @_method_require(is_grouped=True)
+    @_validate_lrs('grouped')
     def group_counts(self) -> pd.Series:
         """
         Return a Series of counts of events per group in the dataframe based
@@ -1058,6 +1586,58 @@ class LRS_Accessor(object):
         """
         groups, counts = self.events.group_counts()
         return pd.Series(data=counts, index=groups)
+
+    def distance_to_next(
+        self,
+        anchor: str | tuple[str, str] | None = None,
+        direction: str = 'forward',
+        negatives: str = 'keep',
+        sort: bool = True
+    ) -> pd.Series:
+        """
+        Compute the linear distance between each event and its adjacent event
+        within the same group based on the LRS key columns, e.g., the gap
+        between consecutive events along a reference line.
+
+        Parameters
+        ----------
+        anchor : str or tuple of str, optional
+            The event anchor point(s) used to measure distance. A single anchor
+            name is applied to both events; a tuple ``(from_anchor, to_anchor)``
+            measures from ``from_anchor`` on the earlier event to ``to_anchor``
+            on the later event. Valid anchors are {'begs', 'ends', 'centers', 
+            'locs'}, subject to event type. If None, defaults to 
+            ('ends', 'begs') for linear events (the gap between consecutive 
+            events) and ('locs', 'locs') for point events.
+        direction : {'forward', 'backward'}, default 'forward'
+            Whether each distance is attributed to the earlier event (forward,
+            the distance to the next event, with the last event in each group
+            set to NaN) or the later event (backward, the distance from the
+            previous event, with the first event in each group set to NaN).
+        negatives : {'keep', 'zero', 'absolute', 'raise'}, default 'keep'
+            How to treat negative distances, which arise from overlapping or
+            out-of-order events. 'keep' returns signed values, 'zero' clamps
+            negatives to zero, 'absolute' returns magnitudes, and 'raise'
+            raises an error if any negative distance is encountered.
+        sort : bool, default True
+            Whether to sort the events by their standard order before computing
+            distances, realigning the results to the original DataFrame order.
+            If False, distances are computed on the current DataFrame order.
+
+        Returns
+        -------
+        distances : pd.Series
+            A series of distances aligned to the DataFrame, with NaN where no
+            adjacent event exists within the group.
+        """
+        distances = self.events.distance_to_next(
+            anchor=anchor,
+            direction=direction,
+            negatives=negatives,
+            sort=sort
+        )
+        return pd.Series(
+            data=distances, index=self.index, name='distance_to_next')
 
     def sort_standard(
         self,
@@ -1087,7 +1667,7 @@ class LRS_Accessor(object):
         else:
             return (df, sorter) if return_index else df
         
-    @_method_require(is_grouped=True)
+    @_validate_lrs('grouped')
     def get_group(self, group: str | list) -> pd.DataFrame:
         """
         Retrieve a subset of the dataframe corresponding to a specific group
@@ -1111,7 +1691,7 @@ class LRS_Accessor(object):
         # Return subset of dataframe
         return self.df.loc[index]
         
-    @_method_require(is_linear=True, is_spatial=True)
+    @_validate_lrs('linear', 'spatial')
     def get_chains(self, name: str | None = None, enforce_m: bool = True, include_chain: bool = False) -> pd.Series:
         """
         Identify the chain indices for each event in the dataframe based on 
@@ -1187,7 +1767,7 @@ class LRS_Accessor(object):
         )
         return chains.reindex_like(self.df)
     
-    @_method_require(is_linear=True, is_spatial=True)
+    @_validate_lrs('linear', 'spatial')
     def add_chaining(self, name: str | None = None, inplace: bool = False, replace: bool = False, enforce_m: bool = True) -> pd.DataFrame | None:
         """
         Add chain indices to the dataframe based on contiguous linear 
@@ -1236,7 +1816,7 @@ class LRS_Accessor(object):
             df.lr.set_lrs(new_lrs, inplace=True)
         return None if inplace else df
     
-    @_method_require(is_point=True)
+    @_validate_lrs('point')
     def point_to_linear(
         self,
         beg_col: str | None = None,
@@ -1306,7 +1886,7 @@ class LRS_Accessor(object):
             df.lr.set_lrs(new_lrs, inplace=True)
         return None if inplace else df
     
-    @_method_require(is_spatial=True)
+    @_validate_lrs('spatial')
     def generate_linear_events(
         self,
         beg_col: str | None = None,
@@ -1399,13 +1979,25 @@ class LRS_Accessor(object):
                     f"Column name '{col_name}' is already in use in the "
                     "DataFrame."
                 )
+        # Reject zero-length geometries, which would produce invalid events
+        geom_lengths = shapely.length(self.geoms)
+        if (geom_lengths == 0).any():
+            n = int((geom_lengths == 0).sum())
+            raise GeometryTopologyError(
+                f"{n} zero-length geometr{'y' if n == 1 else 'ies'} found in "
+                "the geometry column. Remove or repair these geometries before "
+                "generating linear events."
+            )
         
-        # Iterate over groups using base keys (without chain column)
+        # Iterate over groups using base keys only, ignoring both any existing 
+        # chaining on the LRS and the target chain column if it is listed as 
+        # an explicit key, since chains are recomputed here
+        base = self.ignore_chain().lr.remove_key(chain_col, errors='ignore')
         index  = []
         chains = []
         begs   = []
         ends   = []
-        for group, df in self.remove_key(chain_col, errors='ignore').lr.iter_groups():
+        for group, df in base.lr.iter_groups():
             # Get group geometries
             geoms = df[self.geom_col].values
             # Get chain indices
@@ -1472,7 +2064,16 @@ class LRS_Accessor(object):
         # Add M-enabled geometries if needed
         if add_geom_m:
             df.lr.add_geom_m(name=geom_m_col, inplace=True)
-        
+
+        # Warn if any events collapsed to a zero measure length (scale of zero)
+        if (df.lr.geometry_scale == 0).any():
+            warnings.warn(
+                "Zero-length events were generated for non-zero-length "
+                "geometries due to the `decimals` rounding parameter. "
+                "Increase the `decimals` parameter to avoid rounding errors.",
+                GeometryScaleWarning
+            )
+
         # Return updated DataFrame
         return None if inplace else df
 
@@ -1583,7 +2184,7 @@ class LRS_Accessor(object):
             obj.ends = events.ends
         return None if inplace else obj.df
     
-    @_method_require(is_grouped=True)
+    @_validate_lrs('grouped')
     def impute_keys(
         self,
         other: pd.DataFrame,
@@ -1671,7 +2272,7 @@ class LRS_Accessor(object):
         df.lr.set_lrs(self.lrs, inplace=True)
         return df
     
-    @_method_require(is_linear=True)
+    @_validate_lrs('linear')
     def resegment(
         self,
         length: float = 1,
@@ -1799,7 +2400,7 @@ class LRS_Accessor(object):
         # Return results
         return (df, relation) if return_relation else df
     
-    @_method_require(is_linear=True)
+    @_validate_lrs('linear')
     def separate(
         self,
         anchor: str = 'centers',
@@ -1845,7 +2446,7 @@ class LRS_Accessor(object):
         df[self.end_col] = events.ends
         return None if inplace else df
 
-    @_method_require(is_linear=True)
+    @_validate_lrs('linear')
     def dissolve(
         self, 
         retain: list[str] = [], 
@@ -1904,6 +2505,23 @@ class LRS_Accessor(object):
                     f"remove_key()."
                 )
             key_col = retain
+        # Enforce non-null key columns (LRS keys and retained columns); null
+        # values make groups incomparable when sorting during dissolve.
+        null_cols = [c for c in key_col if self.df[c].isna().any()]
+        if null_cols:
+            raise ValueError(
+                f"Key columns {null_cols} contain null values, which cannot be "
+                f"used to group and sort events during dissolve. Please resolve "
+                f"missing values before dissolving."
+            )
+        # Warn on zero-length events, which can make non-adjacent events share
+        # identical bounds and dissolve into unexpected merges
+        if (self.event_lengths == 0).any():
+            warnings.warn(
+                "Zero-length events were found in the input dataframe. "
+                "Dissolving these may produce errors or unexpected results.",
+                GeometryScaleWarning
+            )
         # Dissolve events
         events = self.get_events(key_col=key_col, require=True)
         data, index, relation = events.dissolve(sort=sort, return_index=True, return_relation=True)
@@ -1979,7 +2597,7 @@ class LRS_Accessor(object):
         # Return results
         return (df, relation) if return_relation else df
     
-    @_method_require(is_linear=True)
+    @_validate_lrs('linear')
     def constrain_to(
         self,
         other: pd.DataFrame,
@@ -2087,7 +2705,7 @@ class LRS_Accessor(object):
         
         return constrained
 
-    @_method_require(is_linear=True, is_spatial=True, is_spatial_m=True)
+    @_validate_lrs('linear', 'spatial', 'spatial_m')
     def split(
         self,
         mask,
@@ -2212,7 +2830,7 @@ class LRS_Accessor(object):
         )
         return integrated_df.reset_index(drop=True)
 
-    @_method_require(is_linear=True, is_spatial=True, is_spatial_m=True)
+    @_validate_lrs('linear', 'spatial', 'spatial_m')
     def clip(
         self,
         mask,
@@ -2306,7 +2924,7 @@ class LRS_Accessor(object):
 
         return result
 
-    @_method_require(is_linear=True)
+    @_validate_lrs('linear')
     def integrate(
         self,
         objs: pd.DataFrame | list[pd.DataFrame],
@@ -2358,7 +2976,7 @@ class LRS_Accessor(object):
             index_adjustment=1
         )
     
-    @_method_require(is_linear=True)
+    @_validate_lrs('linear')
     def cut_from(
         self,
         other: gpd.GeoDataFrame,
@@ -2448,7 +3066,7 @@ class LRS_Accessor(object):
             df.lr.set_lrs(lrs, inplace=True)
         return None if inplace else df
     
-    @_method_require(is_located=True)
+    @_validate_lrs('located')
     def interpolate_from(
         self,
         other: pd.DataFrame,
@@ -2673,6 +3291,7 @@ class LRS_Accessor(object):
         )
         return None if inplace else df
 
+    @_validate_lrs('spatial_m')
     def extract_m_values(
         self,
         beg_col: str | None = None,
@@ -2969,10 +3588,11 @@ class LRS_Accessor(object):
         df[name] = labels
         return None if inplace else df
 
-    @_method_require(is_spatial=True)
+    @_validate_lrs('spatial')
     def generate_intersections(
         self,
         exclude_groups: bool | str | list[str] = True,
+        match_groups: str | list[str] | None = None,
         touches: bool = True,
         crosses: bool = True,
         project: bool = True,
@@ -2995,6 +3615,16 @@ class LRS_Accessor(object):
               intersections between segments of the same route.
             - str or list of str : Use the specified column name(s).
             - False : No group exclusion; all intersecting pairs are included.
+        match_groups : str or list of str, optional
+            Column name(s) that must match for an intersection to be created.
+            Pairs are kept only when both geometries share the same value
+            across all of these columns. Useful for fields that indicate
+            whether two geometries are physically connected, such as a road
+            level or layer field (e.g. OSM ``layer``): roads on different
+            levels do not create intersection points, while roads on the same
+            level do. The specified columns must not contain null values;
+            missing values are ambiguous for matching and must be resolved
+            before calling this method.
         touches : bool, default True
             If True, include pairs that share boundary points (endpoints) only.
         crosses : bool, default True
@@ -3038,7 +3668,8 @@ class LRS_Accessor(object):
             cols = exclude_groups
         # Generate intersection nodes (tuple of arrays)
         geoms, indices = generate_intersection_nodes(
-            self.df, exclude_groups=cols, touches=touches, crosses=crosses
+            self.df, exclude_groups=cols, match_groups=match_groups,
+            touches=touches, crosses=crosses,
         )
         # Construct GeoDataFrame from arrays
         result = gpd.GeoDataFrame(
@@ -3053,7 +3684,7 @@ class LRS_Accessor(object):
             )
         return result
 
-    @_method_require(is_spatial=True, is_spatial_m=True, is_linear=True)
+    @_validate_lrs('spatial', 'spatial_m', 'linear')
     def project(
         self,
         other: gpd.GeoDataFrame,
@@ -3061,7 +3692,8 @@ class LRS_Accessor(object):
         nearest: bool = True,
         distance_col: str = 'project_distance',
         replace: bool = False,
-        dropna: bool = True
+        match_on: str | list[str] | dict | None = None,
+        dropna: bool = True,
     ) -> gpd.GeoDataFrame:
         """
         Project the input DataFrame of point events onto the active DataFrame
@@ -3079,12 +3711,26 @@ class LRS_Accessor(object):
             Whether to choose only the nearest match within the defined buffer. 
             If False, all matches will be returned. If True, when multiple 
             equidistant points exist, choose the first result that appears.
-        dist_label : str, default 'project_distance'
+        distance_col : str, default 'project_distance'
             The label for the distance column in the returned DataFrame.
         replace : bool, default False
             Whether to replace the existing key and location columns in the 
             dataframe. If False, an error will be raised if the columns 
             already exist.
+        match_on : str, list of str, or dict, optional
+            One or more attributes that must agree between the linear events
+            and ``other`` for a projection to be considered valid. This is
+            useful when the correct linear event is already known for each
+            point (e.g. a known route identifier), preventing points from
+            being projected onto a nearer but incorrect event. Provide a
+            dict mapping columns in the events collection to columns in
+            ``other``, mirroring the call order ``events.project(other)``,
+            with the events-collection column as the key and the ``other``
+            column as the value (e.g. ``{'Route_ID': 'Known_Route_ID'}``).
+            Alternatively, provide a string or list of strings when the
+            columns share the same name in both frames. When provided,
+            candidates are restricted to attribute matches before the nearest
+            event (if ``nearest=True``) is selected.
         dropna : bool, default True
             Whether to drop rows from the returned DataFrame where no matching
             linear event was found within the defined buffer. Events with no
@@ -3126,21 +3772,61 @@ class LRS_Accessor(object):
                     f"{', '.join(overlapping_cols)}"
                 )
 
-        # Spatial join points to lines
+        # Normalize attribute matching into a mapping of {events_col: other_col}
+        if match_on is None:
+            match_map = {}
+        elif isinstance(match_on, dict):
+            match_map = dict(match_on)
+        elif isinstance(match_on, str):
+            match_map = {match_on: match_on}
+        elif isinstance(match_on, (list, tuple)):
+            match_map = {col: col for col in match_on}
+        else:
+            raise TypeError(
+                "`match_on` must be None, a string, a list of strings, or a "
+                "dict mapping columns in the events collection to columns in "
+                "`other`."
+            )
+        for events_col, other_col in match_map.items():
+            if events_col not in self.df.columns:
+                raise KeyError(
+                    f"`match_on` column '{events_col}' not found in the events "
+                    "collection dataframe."
+                )
+            if other_col not in other.columns:
+                raise KeyError(
+                    f"`match_on` column '{other_col}' not found in `other`."
+                )
+
+        # Spatial join points to lines. Attribute match columns are copied to
+        # collision-safe temporary columns so they can be compared post-join.
         select_cols = self.key_col + [self.geom_col, self.geom_m_col]
-        if nearest:
+        right = self.df[select_cols]
+        match_pairs = []
+        if match_map:
+            right = right.copy()
+            for i, (events_col, other_col) in enumerate(match_map.items()):
+                tmp = f'__match_{i}__'
+                right[tmp] = self.df[events_col]
+                match_pairs.append((other_col, tmp))
+
+        # Attribute matching requires evaluating every candidate within the
+        # buffer, so it always uses the dwithin-based join.
+        if nearest and not match_map:
             joined = other.drop(columns=protected_cols, errors='ignore') \
                 .sjoin_nearest(
-                self.df[select_cols],
+                right,
                 how='left',
                 max_distance=buffer,
                 distance_col=distance_col,
             )
+
             # Drop duplicates for cases of equidistant matches
             joined = joined[~joined.index.duplicated(keep='first')]
         else:
-            joined = other.sjoin(
-                self.df[select_cols],
+            joined = other.drop(columns=protected_cols, errors='ignore') \
+                .sjoin(
+                right,
                 how='left',
                 predicate='dwithin',
                 distance=buffer,
@@ -3153,7 +3839,29 @@ class LRS_Accessor(object):
                 crs=getattr(self.df, 'crs', None),
             )
             joined[distance_col] = left_geoms.distance(right_geoms)
-        
+
+            # Restrict candidates to those whose requested attributes agree,
+            # preserving unmatched (no candidate) rows so that dropna=False
+            # continues to yield a row per input feature.
+            if match_map:
+                keep = joined[index_right_name].isna().values
+                attr_match = np.ones(len(joined), dtype=bool)
+                for other_col, tmp in match_pairs:
+                    attr_match &= joined[other_col].values == joined[tmp].values
+                joined = joined[keep | attr_match].drop(
+                    columns=[tmp for _, tmp in match_pairs])
+                # Reduce to the single nearest matching candidate if requested
+                if nearest:
+                    joined = joined.sort_values(distance_col, kind='stable')
+                    joined = joined[~joined.index.duplicated(keep='first')]
+                # Restore input features that lost all candidates to matching
+                if not dropna:
+                    missing = other.index.difference(joined.index)
+                    if len(missing) > 0:
+                        placeholder = other.loc[missing].drop(
+                            columns=protected_cols, errors='ignore')
+                        joined = pd.concat([joined, placeholder])
+
         # Project input points onto event geometries (vectorized)
         locs = geometry.line_locate_point_m(
             joined[self.geom_m_col].values,
@@ -3169,7 +3877,75 @@ class LRS_Accessor(object):
             )
         # Return projected dataframe
         return joined.drop(columns=[self.geom_m_col]).lr.lrs_like(self)
-    
+
+    @_validate_lrs('spatial', 'spatial_m', 'linear')
+    def parallel_project_hausdorff(
+        self,
+        other: gpd.GeoDataFrame,
+        buffer: float = 0,
+        max_distance: float | None = None,
+        match: int = 1,
+        densify: float | None = None,
+        replace: bool = False,
+    ) -> gpd.GeoDataFrame:
+        """
+        Project linear geometries from ``other`` onto the active DataFrame's
+        LRS using a matching algorithm based on the Hausdorff distance metric.
+
+        This is the accessor equivalent of
+        :func:`linref.ext.spatial.parallel_project_hausdorff`, where the active
+        DataFrame serves as the projection ``target``.
+
+        Parameters
+        ----------
+        other : GeoDataFrame
+            The GeoDataFrame containing geometries to be projected. These
+            geometries must be singlepart.
+        buffer : float, default 0
+            The buffer distance (in the units of the CRS) to use when
+            identifying candidate target geometries.
+        max_distance : float, optional
+            The maximum allowable Hausdorff distance (in the units of the CRS)
+            for a candidate target geometry to be considered a valid match.
+            Geometries with a Hausdorff distance exceeding this value will not
+            be matched. If not specified, will default to be equal to the
+            buffer value.
+        match : int, default 1
+            The number of closest matching target geometries to return for
+            each projected geometry based on the Hausdorff distance metric. If
+            set to 1, only the closest match is returned. If set to a value
+            greater than 1, the specified number of closest matches are
+            returned. If set to 0, all candidate matches within the
+            max_distance are returned.
+        densify : float, optional
+            A value between 0 and 1 indicating the fraction of each geometry's
+            length to use for densification when computing the Hausdorff
+            distance. Densification adds additional vertices along the geometry
+            to improve the accuracy of the distance calculation. If not
+            specified, no densification is applied.
+        replace : bool, default False
+            If True, will replace any existing linear referencing columns in
+            ``other`` with the newly computed values. If False, will raise an
+            error if ``other`` already contains linear referencing columns from
+            the active DataFrame's system.
+
+        Returns
+        -------
+        GeoDataFrame
+            A new GeoDataFrame containing the projected geometries with linear
+            referencing information based on the active DataFrame's system.
+        """
+        from linref.ext.spatial import parallel_project_hausdorff
+        return parallel_project_hausdorff(
+            self.df,
+            other,
+            buffer=buffer,
+            max_distance=max_distance,
+            match=match,
+            densify=densify,
+            replace=replace,
+        )
+
 
 # Helper functions for event operations
 
@@ -3221,6 +3997,17 @@ def check_compatibility(dfs: list[pd.DataFrame]) -> list[pd.DataFrame]:
                     "of key columns than the dataframe at index 0. Received "
                     f"{len(df.lr.key_col)} columns, but expected "
                     f"{len(primary_df.lr.key_col)}."
+                )
+            # Key column names; known limitation (GH #53)
+            if list(primary_df.lr.key_col) != list(df.lr.key_col):
+                raise LRSCompatibilityError(
+                    f"LRS of dataframe at index {i + 1} has different key "
+                    "column names than the dataframe at index 0. Received "
+                    f"{list(df.lr.key_col)}, but expected "
+                    f"{list(primary_df.lr.key_col)}. Key column names must "
+                    "currently be identical between dataframes for this "
+                    "operation; rename the key columns to match (known "
+                    "issue, see linref GH #53)."
                 )
             # Key column data types
             if primary_df.lr.events.groups.dtype != df.lr.events.groups.dtype:

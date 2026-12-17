@@ -855,6 +855,63 @@ class TestAggregationMethods(unittest.TestCase):
         self.assertIn(result[1], [10.0, 20.0])
 
 
+class TestLengthWeightedAggregation(unittest.TestCase):
+    """
+    Overlay-based mean and mode are weighted by overlap length, regardless of
+    the lengths of the source events (GitHub issue #51).
+    """
+
+    def setUp(self):
+        # Two identical target events, each in its own group
+        self.left = base.EventsData(
+            begs=np.array([10.0, 10.0]),
+            ends=np.array([20.0, 20.0]),
+            groups=np.array([1, 2])
+        )
+        # Group 1: a long 'A' event overlapping 6 units and a short 'B' event
+        #   fully contained, overlapping 4 units.
+        # Group 2: 'A' split into two short pieces overlapping 4 units total
+        #   and a long 'B' event overlapping 6 units.
+        self.right = base.EventsData(
+            begs=np.array([0.0, 16.0, 10.0, 12.0, 14.0]),
+            ends=np.array([16.0, 20.0, 12.0, 14.0, 40.0]),
+            groups=np.array([1, 1, 2, 2, 2])
+        )
+        self.categ = np.array(['A', 'B', 'A', 'A', 'B'], dtype=object)
+        self.values = np.array([10.0, 20.0, 10.0, 10.0, 20.0])
+        self.relation = relate.EventsRelation(self.left, self.right)
+
+    def test_mode_unequal_source_lengths(self):
+        result = self.relation.mode(data=self.categ)
+        np.testing.assert_array_equal(result, ['A', 'B'])
+
+    def test_mean_unequal_source_lengths(self):
+        result = self.relation.mean(data=self.values)
+        # (6 * 10 + 4 * 20) / 10 and (4 * 10 + 6 * 20) / 10
+        np.testing.assert_allclose(result, [14.0, 16.0])
+
+    def test_mode_and_mean_axis0(self):
+        relation = relate.EventsRelation(self.right, self.left)
+        np.testing.assert_array_equal(
+            relation.mode(data=self.categ, axis=0), ['A', 'B'])
+        np.testing.assert_allclose(
+            relation.mean(data=self.values, axis=0), [14.0, 16.0])
+
+    def test_explicit_norm_by_overrides_weighting(self):
+        # Weighting by share of each source event favors the short events
+        result = self.relation.mode(data=self.categ, norm_by='right')
+        np.testing.assert_array_equal(result, ['B', 'A'])
+
+    def test_aggregator_call_order(self):
+        # Cached overlay data from one aggregator must not leak into another
+        # that uses different overlay weights.
+        ones = np.ones(5)
+        expected_sum = [6 / 16 + 4 / 4, 2 / 2 + 2 / 2 + 6 / 26]
+        np.testing.assert_allclose(self.relation.mean(data=self.values), [14.0, 16.0])
+        np.testing.assert_allclose(self.relation.sum(data=ones), expected_sum)
+        np.testing.assert_allclose(self.relation.mean(data=self.values), [14.0, 16.0])
+
+
 class TestAggregationWithPointEvents(unittest.TestCase):
     """Test cases for aggregation with point events."""
     
@@ -1289,6 +1346,76 @@ class TestSum(unittest.TestCase):
         result = relation.sum(
             data=np.array([100.0]), method='overlay', axis=1, conserve=True)
         self.assertAlmostEqual(float(result), 0.0)
+
+
+class TestNullGroupHandling(unittest.TestCase):
+    """Test cases for relations between events with null group keys."""
+
+    def test_overlay_with_null_group(self):
+        """Events with a null group produce an empty row and match dropping."""
+        left = base.EventsData(
+            begs=np.array([0.0, 0.0, 5.0]),
+            ends=np.array([10.0, 10.0, 15.0]),
+            groups=np.array(['A', np.nan, 'A'], dtype=object)
+        )
+        right = base.EventsData(
+            begs=np.array([0.0, 5.0]),
+            ends=np.array([10.0, 15.0]),
+            groups=np.array(['A', 'A'], dtype=object)
+        )
+        result = relate.EventsRelation(left, right).overlay(normalize=False)
+
+        # Output preserves full shape (3 left events x 2 right events)
+        self.assertEqual(result.shape, (3, 2))
+        # The null-group event (row 1) has no overlap with anything
+        np.testing.assert_array_equal(result.toarray()[1], [0.0, 0.0])
+        # Valid rows are unaffected: left[0] (0-10, A) overlaps right[0] (0-10)
+        # fully and right[1] (5-15) by 5 units
+        self.assertAlmostEqual(result[0, 0], 10.0)
+        self.assertAlmostEqual(result[0, 1], 5.0)
+
+    def test_mode_with_null_group(self):
+        """Mode aggregation over string data succeeds despite null groups."""
+        left = base.EventsData(
+            begs=np.array([0.0, 0.0, 0.0, 5.0]),
+            ends=np.array([10.0, 10.0, 10.0, 15.0]),
+            groups=np.array(['A', 'B', np.nan, 'A'], dtype=object)
+        )
+        right = base.EventsData(
+            begs=np.array([0.0, 0.0, 5.0]),
+            ends=np.array([10.0, 10.0, 15.0]),
+            groups=np.array(['A', 'B', 'A'], dtype=object)
+        )
+        relation = relate.EventsRelation(left, right)
+        data = np.array(['x', 'y', 'z'], dtype=object)
+
+        result = relation.mode(data=data, axis=1)
+
+        # The null-group left event (index 2) has no intersections -> NaN
+        self.assertTrue(pd.isna(result[2]))
+        # Valid events resolve to the expected modes
+        self.assertEqual(result[0], 'x')
+        self.assertEqual(result[1], 'y')
+        self.assertEqual(result[3], 'z')
+
+    def test_null_groups_do_not_match_each_other(self):
+        """Null-group events on both sides must not intersect one another."""
+        left = base.EventsData(
+            begs=np.array([0.0, 0.0]),
+            ends=np.array([10.0, 10.0]),
+            groups=np.array(['A', np.nan], dtype=object)
+        )
+        right = base.EventsData(
+            begs=np.array([0.0, 0.0]),
+            ends=np.array([10.0, 10.0]),
+            groups=np.array(['A', np.nan], dtype=object)
+        )
+        result = relate.EventsRelation(left, right).intersect()
+
+        # The two null-group events (row 1, col 1) must not match
+        self.assertFalse(bool(result.toarray()[1, 1]))
+        # The valid pair (A <-> A) does intersect
+        self.assertTrue(bool(result.toarray()[0, 0]))
 
 
 if __name__ == '__main__':
