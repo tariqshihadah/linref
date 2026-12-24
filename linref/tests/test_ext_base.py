@@ -2701,11 +2701,6 @@ class TestClipMethod(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.roads.lr.clip(self.polygon, keep='middle')
 
-    def test_clip_invalid_predicate(self):
-        """Invalid predicate raises ValueError or AttributeError."""
-        with self.assertRaises((ValueError, AttributeError)):
-            self.roads.lr.clip(self.polygon, predicate='not_a_predicate')
-
     def test_clip_non_polygon_mask(self):
         """Non-polygon mask raises TypeError."""
         with self.assertRaises(TypeError):
