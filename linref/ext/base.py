@@ -2873,6 +2873,10 @@ class LRS_Accessor(object):
                 "Must be 'inside' or 'outside'."
             )
 
+        # Validate keep_boundary parameter
+        if not isinstance(keep_boundary, (bool, np.bool_)):
+            raise TypeError("The `keep_boundary` parameter must be a boolean.")
+
         # Validate mask is polygon type
         if isinstance(mask, gpd.GeoDataFrame):
             mask_geom = mask.geometry.values
@@ -2908,10 +2912,18 @@ class LRS_Accessor(object):
         midpoints = shapely.line_interpolate_point(
             np.asarray(result[self.geom_col].values), 0.5, normalized=True
         )
+        mask_test = shapely.covered_by(midpoints, filter_geom)
+
+        # Classify segments along the boundary by `keep_boundary` instead,
+        # since their midpoints may round to either side of it
+        on_boundary = shapely.covered_by(
+            np.asarray(result[self.geom_col].values),
+            shapely.boundary(filter_geom),
+        )
         if keep_boundary:
-            mask_test = shapely.covered_by(midpoints, filter_geom)
+            mask_test = mask_test | on_boundary
         else:
-            mask_test = shapely.within(midpoints, filter_geom)
+            mask_test = mask_test & ~on_boundary
         if keep == 'outside':
             mask_test = ~mask_test
         result = result[mask_test].reset_index(drop=True)
