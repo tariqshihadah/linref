@@ -15,7 +15,7 @@ from linref.utility.utility import label_list_or_none
 from linref.events.base import EventsData
 from linref.events import modify, relate, integration
 from linref import geometry
-from linref.errors import LRSConfigurationError, LRSCompatibilityError, GeometryTopologyError, GeometryMeasureError, GeometryScaleWarning
+from linref.errors import LRSConfigurationError, LRSCompatibilityError, GeometryTopologyError, GeometryMeasureError, GeometryScaleWarning, LinrefDeprecationWarning
 from linref.ext.validation import _method_deprecates_geometry, _validate_lrs
 from linref.ext.lrs import LRS
 from linref.options import options, set_default_lrs
@@ -2837,6 +2837,7 @@ class LRS_Accessor(object):
         keep: str = 'inside',
         keep_boundary: bool = True,
         cut_geom: bool = True,
+        predicate: str | None = None,
     ) -> pd.DataFrame:
         """
         Clip linearly-referenced events to a polygon boundary. Events are
@@ -2859,6 +2860,10 @@ class LRS_Accessor(object):
             Whether to cut new geometries for the split events from the
             original M-enabled geometries. When True, the result is a
             GeoDataFrame with valid geometries for each segment.
+        predicate : {'covered_by', 'within'}, optional
+            Deprecated since 1.1.0, use `keep_boundary` instead. When given,
+            'covered_by' sets `keep_boundary` to True and 'within' sets it to
+            False.
 
         Returns
         -------
@@ -2871,6 +2876,21 @@ class LRS_Accessor(object):
             raise ValueError(
                 f"Invalid value for `keep`: '{keep}'. "
                 "Must be 'inside' or 'outside'."
+            )
+
+        # Convert deprecated predicate parameter to keep_boundary
+        if predicate is not None:
+            if predicate not in ('covered_by', 'within'):
+                raise ValueError(
+                    f"Invalid value for `predicate`: '{predicate}'. "
+                    "Must be 'covered_by' or 'within'."
+                )
+            keep_boundary = predicate == 'covered_by'
+            warnings.warn(
+                "The `predicate` parameter of `clip` is deprecated since "
+                f"linref 1.1.0. Use `keep_boundary={keep_boundary}` instead.",
+                LinrefDeprecationWarning,
+                stacklevel=3,
             )
 
         # Validate keep_boundary parameter
