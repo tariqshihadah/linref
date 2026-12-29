@@ -22,7 +22,7 @@ from linref.options import options, set_default_lrs
 from linref.ext.base import check_compatibility
 from linref.errors import (
     LRSConfigurationError, LRSCompatibilityError, GeometryTopologyError,
-    GeometryMeasureError, GeometryScaleWarning,
+    GeometryMeasureError, GeometryScaleWarning, LinrefDeprecationWarning,
 )
 from linref.geometry import LineStringM
 
@@ -2672,6 +2672,16 @@ class TestClipMethod(unittest.TestCase):
         # Polygon covering x=[3,12]
         self.polygon = Polygon([(3, -1), (12, -1), (12, 1), (3, 1)])
 
+    def _single_event(self, line):
+        """Build a single event with M-enabled geometry from a line."""
+        return gpd.GeoDataFrame({
+            'route': ['A'],
+            'beg': [0.0],
+            'end': [line.length],
+            'geometry': [line],
+            'geometry_m': [LineStringM(line, m=[0.0, line.length])],
+        }, geometry='geometry').lr.lrs_like(self.roads)
+
     def test_clip_inside(self):
         """Clip keep='inside' retains only segments inside the polygon."""
         result = self.roads.lr.clip(self.polygon, keep='inside')
@@ -2701,15 +2711,67 @@ class TestClipMethod(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.roads.lr.clip(self.polygon, keep='middle')
 
-    def test_clip_invalid_predicate(self):
-        """Invalid predicate raises ValueError or AttributeError."""
-        with self.assertRaises((ValueError, AttributeError)):
-            self.roads.lr.clip(self.polygon, predicate='not_a_predicate')
-
     def test_clip_non_polygon_mask(self):
         """Non-polygon mask raises TypeError."""
         with self.assertRaises(TypeError):
             self.roads.lr.clip(LineString([(0, 0), (10, 0)]))
+
+    def test_clip_invalid_keep_boundary(self):
+        """Non-boolean keep_boundary, such as a predicate, raises TypeError."""
+        with self.assertRaises(TypeError):
+            self.roads.lr.clip(self.polygon, 'inside', 'within')
+
+    def test_clip_deprecated_predicate(self):
+        """Passing the deprecated predicate parameter raises a warning."""
+        with self.assertWarns(LinrefDeprecationWarning):
+            self.roads.lr.clip(self.polygon, predicate='within')
+
+    def test_clip_buffer_mask(self):
+        """Segments cut by a buffered mask are classified correctly (#42)."""
+        x, y = 2035759.1455780738, 1104936.629180962
+        road = self._single_event(
+            LineString([(x - 12000, y - 3000), (x + 9000, y + 4000)])
+        )
+        mask = Point(x, y).buffer(2640)
+
+        inside = road.lr.clip(mask, keep='inside')
+        outside = road.lr.clip(mask, keep='outside')
+
+        # The road enters and leaves the mask once
+        self.assertEqual(len(inside), 1)
+        self.assertEqual(len(outside), 2)
+        self.assertAlmostEqual(outside['end'].iloc[0], inside['beg'].iloc[0])
+        self.assertAlmostEqual(outside['beg'].iloc[1], inside['end'].iloc[0])
+
+    def test_clip_along_sloped_boundary(self):
+        """Events along a sloped mask edge are classified by keep_boundary."""
+        from shapely.geometry import Polygon
+
+        road = self._single_event(LineString([(1, 1), (2, 1.3)]))
+        # The road is an edge of both masks, which lie on opposite sides of it
+        masks = {
+            'above': Polygon([(1, 1), (2, 1.3), (0, 3)]),
+            'below': Polygon([(1, 1), (2, 1.3), (2, 0)]),
+        }
+        for side, mask in masks.items():
+            for keep_boundary in (True, False):
+                with self.subTest(side=side, keep_boundary=keep_boundary):
+                    inside = road.lr.clip(
+                        mask, keep='inside', keep_boundary=keep_boundary)
+                    outside = road.lr.clip(
+                        mask, keep='outside', keep_boundary=keep_boundary)
+                    self.assertEqual(len(inside), int(keep_boundary))
+                    self.assertEqual(len(outside), int(not keep_boundary))
+
+    def test_clip_without_cut_geom(self):
+        """cut_geom=False returns the same measures without geometries."""
+        expected = self.roads.lr.clip(self.polygon)
+        result = self.roads.lr.clip(self.polygon, cut_geom=False)
+
+        np.testing.assert_array_equal(result['beg'], expected['beg'])
+        np.testing.assert_array_equal(result['end'], expected['end'])
+        self.assertNotIn('geometry', result.columns)
+        self.assertNotIn('geometry_m', result.columns)
 
     def test_clip_total_mileage_conservation(self):
         """Inside + outside mileage equals original total."""

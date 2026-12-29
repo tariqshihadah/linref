@@ -15,7 +15,7 @@ from linref.utility.utility import label_list_or_none
 from linref.events.base import EventsData
 from linref.events import modify, relate, integration
 from linref import geometry
-from linref.errors import LRSConfigurationError, LRSCompatibilityError, GeometryTopologyError, GeometryMeasureError, GeometryScaleWarning
+from linref.errors import LRSConfigurationError, LRSCompatibilityError, GeometryTopologyError, GeometryMeasureError, GeometryScaleWarning, LinrefDeprecationWarning
 from linref.ext.validation import _method_deprecates_geometry, _validate_lrs
 from linref.ext.lrs import LRS
 from linref.options import options, set_default_lrs
@@ -2835,13 +2835,14 @@ class LRS_Accessor(object):
         self,
         mask,
         keep: str = 'inside',
-        predicate: str = 'covered_by',
+        keep_boundary: bool = True,
         cut_geom: bool = True,
+        predicate: str | None = None,
     ) -> pd.DataFrame:
         """
         Clip linearly-referenced events to a polygon boundary. Events are
         split where the polygon boundary intersects event geometries, then
-        filtered by their spatial relationship to the polygon.
+        filtered by whether their midpoints fall inside the polygon.
 
         Parameters
         ----------
@@ -2850,19 +2851,17 @@ class LRS_Accessor(object):
             against. Must be Polygon or MultiPolygon type.
         keep : {'inside', 'outside'}, default 'inside'
             Which split segments to retain:
-            - 'inside' : Keep segments that satisfy the predicate against the
-              mask geometry.
-            - 'outside' : Keep segments that do not satisfy the predicate.
-        predicate : str, default 'covered_by'
-            The spatial predicate used to classify segments as "inside" the
-            mask. Common choices:
-            - 'covered_by' : Segment is inside or on the boundary of the mask.
-            - 'within' : Segment is strictly inside the mask (boundary-
-              coincident segments are excluded).
+            - 'inside' : Keep segments which fall inside the mask.
+            - 'outside' : Keep segments which fall outside the mask.
+        keep_boundary : bool, default True
+            Whether segments which run along the mask boundary are classified
+            as inside the mask. When False, they are classified as outside.
         cut_geom : bool, default True
             Whether to cut new geometries for the split events from the
             original M-enabled geometries. When True, the result is a
             GeoDataFrame with valid geometries for each segment.
+        predicate : str, optional
+            Deprecated since 1.1.0 and ignored. Use `keep_boundary` instead.
 
         Returns
         -------
@@ -2876,6 +2875,19 @@ class LRS_Accessor(object):
                 f"Invalid value for `keep`: '{keep}'. "
                 "Must be 'inside' or 'outside'."
             )
+
+        # Warn about deprecated predicate parameter
+        if predicate is not None:
+            warnings.warn(
+                "The `predicate` parameter of `clip` is deprecated since linref "
+                "1.1.0 and is ignored. Use `keep_boundary` instead.",
+                LinrefDeprecationWarning,
+                stacklevel=3,
+            )
+
+        # Validate keep_boundary parameter
+        if not isinstance(keep_boundary, (bool, np.bool_)):
+            raise TypeError("The `keep_boundary` parameter must be a boolean.")
 
         # Validate mask is polygon type
         if isinstance(mask, gpd.GeoDataFrame):
@@ -2899,29 +2911,40 @@ class LRS_Accessor(object):
                 "geometries. Use `split()` for LineString masks."
             )
 
-        # Split events at polygon boundaries
-        result = self.split(mask, cut_geom=cut_geom)
+        # Split events at polygon boundaries, always cutting geometries since
+        # they are needed to classify the segments
+        result = self.split(mask, cut_geom=True)
 
         # Build the filter polygon
         filter_geom = shapely.union_all(mask_geom)
 
-        # Filter by spatial predicate on event geometries
-        geom_col = self.geom_col
-        geom_series = gpd.GeoSeries(
-            result[geom_col].values,
-            crs=getattr(self.df, 'crs', None),
+        # Classify segments by their midpoints, since the endpoints created by
+        # the split lie on the mask boundary, where floating point error makes
+        # testing the whole segment unreliable
+        midpoints = shapely.line_interpolate_point(
+            np.asarray(result[self.geom_col].values), 0.5, normalized=True
         )
-        try:
-            mask_test = getattr(geom_series, predicate)(filter_geom)
-        except AttributeError:
-            raise ValueError(
-                f"Invalid value for `predicate`: '{predicate}'. "
-                "Must be a valid spatial predicate method of GeoSeries."
-            )
+        mask_test = shapely.covered_by(midpoints, filter_geom)
+
+        # Classify segments along the boundary by `keep_boundary`, since their
+        # midpoints may round to either side of it
+        on_boundary = shapely.covered_by(
+            np.asarray(result[self.geom_col].values),
+            shapely.boundary(filter_geom),
+        )
+        if keep_boundary:
+            mask_test = mask_test | on_boundary
+        else:
+            mask_test = mask_test & ~on_boundary
         if keep == 'outside':
             mask_test = ~mask_test
         result = result[mask_test].reset_index(drop=True)
 
+        # Drop geometries if not requested
+        if not cut_geom:
+            result = result.drop(
+                columns=[self.geom_col, self.geom_m_col], errors='ignore'
+            )
         return result
 
     @_validate_lrs('linear')
