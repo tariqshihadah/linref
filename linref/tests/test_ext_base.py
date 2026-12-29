@@ -22,7 +22,7 @@ from linref.options import options, set_default_lrs
 from linref.ext.base import check_compatibility
 from linref.errors import (
     LRSConfigurationError, LRSCompatibilityError, GeometryTopologyError,
-    GeometryMeasureError, GeometryScaleWarning,
+    GeometryMeasureError, GeometryScaleWarning, EventTopologyError,
 )
 from linref.geometry import LineStringM
 
@@ -2536,6 +2536,50 @@ class TestConstrainTo(unittest.TestCase):
         np.testing.assert_array_almost_equal(
             sorted(result['end'].values), [15.0, 16.0])
         self.assertEqual(set(result['value'].values), {1, 2})
+
+
+class TestCutMultiple(unittest.TestCase):
+    """Test cutting events which span multiple geometries (#59)."""
+
+    def setUp(self):
+        bounds = [(0, 1), (1, 3), (3, 8), (8, 10), (10, 20)]
+        self.ref = gpd.GeoDataFrame({
+            'route': 'A',
+            'beg': [b for b, _ in bounds],
+            'end': [e for _, e in bounds],
+        }, geometry=[LineString([(b, 0), (e, 0)]) for b, e in bounds]).lr.set_lrs(
+            key_col=['route'], beg_col='beg', end_col='end', closed='left_mod',
+            geom_col='geometry', geom_m_col='geometry_m',
+        ).lr.add_geom_m()
+        self.events = pd.DataFrame({
+            'route': 'A',
+            'beg': [0, 4, 6],
+            'end': [4, 5, 15],
+        }).lr.set_lrs(
+            key_col=['route'], beg_col='beg', end_col='end', closed='left_mod'
+        )
+
+    def test_default_raises_for_spanning_events(self):
+        with self.assertRaisesRegex(EventTopologyError, 'dissolve'):
+            self.events.lr.cut_from(self.ref)
+        with self.assertRaisesRegex(EventTopologyError, 'dissolve'):
+            self.events.lr.relate(self.ref).cut()
+
+    def test_default_cuts_full_extent_after_dissolve(self):
+        result = self.events.lr.cut_from(self.ref.lr.dissolve())
+        for geom, beg, end in zip(result.geometry, self.events['beg'], self.events['end']):
+            self.assertAlmostEqual(geom.coords[0][0], beg)
+            self.assertAlmostEqual(geom.coords[-1][0], end)
+            self.assertAlmostEqual(geom.length, end - beg)
+
+    def test_list_returns_one_list_per_event(self):
+        result = self.events.lr.relate(self.ref).cut(multiple='list')
+        self.assertEqual(result.shape, (3,))
+        self.assertEqual([len(geoms) for geoms in result], [3, 1, 3])
+
+    def test_invalid_multiple_raises(self):
+        with self.assertRaisesRegex(ValueError, 'Invalid'):
+            self.events.lr.relate(self.ref).cut(multiple='error')
 
 
 class TestSplitMethod(unittest.TestCase):

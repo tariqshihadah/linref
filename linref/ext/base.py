@@ -2982,7 +2982,7 @@ class LRS_Accessor(object):
         other: gpd.GeoDataFrame,
         geom_col: str | None = None,
         geom_m_col: str | None = None,
-        multiple: str = 'first',
+        multiple: str = 'raise',
         inplace: bool = False
     ) -> gpd.GeoDataFrame | None:
         """
@@ -3007,13 +3007,18 @@ class LRS_Accessor(object):
             use the geometry_m column name from the other dataframe LRS if present,
             otherwise 'geometry_m'. This will also update the LRS geometry_m 
             column name.
-        multiple : {'first', 'last', 'merge', 'list', 'raise'}, default 'first'
-            The strategy to use when multiple geometries intersect.
-            - 'first' : Use the first intersecting geometry only.
-            - 'last' : Use the last intersecting geometry only.
+        multiple : {'raise', 'first', 'last', 'merge'}, default 'raise'
+            The strategy to use when an event intersects multiple geometries.
+            - 'raise' : Raise an error if multiple geometries intersect. 
+                        Dissolve the other dataframe first (e.g., with 
+                        ``other.lr.dissolve()``) so that each event can be cut 
+                        from a single geometry.
+            - 'first' : Use the first intersecting geometry only. The cut 
+                        geometry is truncated to the bounds of that geometry.
+            - 'last' : Use the last intersecting geometry only. The cut 
+                       geometry is truncated to the bounds of that geometry.
             - 'merge' : Attempt to merge all intersecting geometries into a 
                         single M-enabled geometry.
-            - 'raise' : Raise an error if multiple geometries intersect.
         inplace : bool, default False
             Whether to apply changes to the DataFrame in place.
 
@@ -3021,6 +3026,12 @@ class LRS_Accessor(object):
         -------
         df : GeoDataFrame
             A copy of the current DataFrame with new cut geometries.
+
+        Raises
+        ------
+        EventTopologyError
+            If ``multiple='raise'`` and an event intersects multiple 
+            geometries.
         """
         # Validate other dataframe
         if not isinstance(other, gpd.GeoDataFrame):
