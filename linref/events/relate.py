@@ -7,7 +7,9 @@ from linref import geometry
 from shapely.geometry import LineString
 from linref.events.profile import resolve_profile
 from linref.utility import utility
-from linref.errors import LRSConfigurationError, LRSCompatibilityError
+from linref.errors import (
+    LRSConfigurationError, LRSCompatibilityError, EventTopologyError
+)
 from scipy import sparse as sp
 from scipy.sparse.csgraph import connected_components as _connected_components
 from scipy.stats import norm
@@ -1654,7 +1656,7 @@ class EventsRelation(object):
     @_get_linestring_m_data_wrapper
     @_require_agg_data
     @_validate_agg_1d_data_wrapper
-    def cut(self, data: np.ndarray | None = None, axis: int = 1, multiple: str = 'first', **kwargs) -> np.ndarray:
+    def cut(self, data: np.ndarray | None = None, axis: int = 1, multiple: str = 'raise', **kwargs) -> np.ndarray:
         """
         Cut new linear geometries from intersecting events based on the begin 
         and end bounds of the target events, returning an array of cut 
@@ -1674,14 +1676,19 @@ class EventsRelation(object):
             The axis along which to aggregate the events relationship.
             - 0 : Aggregate left events onto the right events index.
             - 1 : Aggregate right events onto the left events index.
-        multiple : {'first', 'last', 'merge', 'list', 'raise'}, default 'first'
-            The strategy to use when multiple geometries intersect.
-            - 'first' : Use the first intersecting geometry only.
-            - 'last' : Use the last intersecting geometry only.
+        multiple : {'raise', 'first', 'last', 'merge', 'list'}, default 'raise'
+            The strategy to use when an event intersects multiple geometries.
+            - 'raise' : Raise an error if multiple geometries intersect. 
+                        Dissolve the geometry events first (e.g., with 
+                        ``df.lr.dissolve()``) so that each event can be cut 
+                        from a single geometry.
+            - 'first' : Use the first intersecting geometry only. The cut 
+                        geometry is truncated to the bounds of that geometry.
+            - 'last' : Use the last intersecting geometry only. The cut 
+                       geometry is truncated to the bounds of that geometry.
             - 'merge' : Attempt to merge all intersecting geometries into a 
                         single M-enabled geometry.
             - 'list' : Return a list of all cut intersecting geometries.
-            - 'raise' : Raise an error if multiple geometries intersect.
         **kwargs
             Additional keyword arguments to pass to the intersection method
             if it has not been previously computed and cached.
@@ -1693,7 +1700,21 @@ class EventsRelation(object):
             The shape of the array will be (m,), where m is the number of 
             events in the right dataframe if axis=0 or the number of 
             events in the left dataframe if axis=1.
+
+        Raises
+        ------
+        EventTopologyError
+            If ``multiple='raise'`` and an event intersects multiple 
+            geometries.
         """
+        # Validate multiple strategy
+        valid_multiple = ['raise', 'first', 'last', 'merge', 'list']
+        if multiple not in valid_multiple:
+            raise ValueError(
+                f"Invalid 'multiple' value: {multiple!r}. Must be one of "
+                f"{valid_multiple}."
+            )
+
         # Ensure both datasets are linear and contain relevant features
         if not (self.left.is_linear and self.right.is_linear):
             raise ValueError(
@@ -1711,7 +1732,7 @@ class EventsRelation(object):
 
         # Iterate over sparse rows
         output = []
-        for row, beg, end in zip(arr, begs, ends):
+        for i, (row, beg, end) in enumerate(zip(arr, begs, ends)):
             # Get data values
             geoms = data[row.indices]
             # Determine approach to cut multiple geometries
@@ -1721,9 +1742,14 @@ class EventsRelation(object):
                 geoms = geoms[-1:]
             elif multiple == 'raise':
                 if len(geoms) > 1:
-                    raise ValueError(
-                        "Multiple intersecting geometries found when 'raise' "
-                        "option is set for 'cut' aggregation."
+                    raise EventTopologyError(
+                        f"Event at position {i} (begin={beg}, end={end}) "
+                        f"intersects {len(geoms)} geometries. By default, "
+                        "cutting requires each event to intersect a single "
+                        "geometry. Dissolve the geometry events first (e.g., "
+                        "with `df.lr.dissolve()`) so events spanning multiple "
+                        "geometries can be cut, or set `multiple` to 'first', "
+                        "'last', 'merge', or 'list'."
                     )
             # Cut new geometries from intersecting geometries
             cut_geoms = [
@@ -1741,17 +1767,16 @@ class EventsRelation(object):
                 )
             elif multiple == 'list':
                 pass  # Keep as list
-            else:  # 'first' or 'last'
+            else:  # 'raise', 'first', or 'last'
                 cut_geoms = cut_geoms[0] if cut_geoms else None
             # Log values
             output.append(cut_geoms)
         
-        # Convert to numpy array of lists if needed
-        if multiple == 'list':
-            output_array = np.empty((len(output), data.shape[0]), dtype=object)
-            output_array[:] = output
-        else:
-            output_array = np.array(output, dtype=object)
+        # Convert to a 1D object array; assign elementwise so that lists (for
+        # 'list') are stored as array elements rather than broadcast
+        output_array = np.empty(len(output), dtype=object)
+        for i, value in enumerate(output):
+            output_array[i] = value
         return output_array
 
     @_get_selector_data_wrapper
