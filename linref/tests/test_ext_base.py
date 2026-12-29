@@ -2722,19 +2722,9 @@ class TestClipMethod(unittest.TestCase):
             self.roads.lr.clip(self.polygon, 'inside', 'within')
 
     def test_clip_deprecated_predicate(self):
-        """Deprecated predicate warns and is converted to keep_boundary."""
-        # The road runs along the mask boundary, so the predicates differ
-        road = self._single_event(LineString([(3, -1), (12, -1)]))
-        for predicate, expected in (('covered_by', 1), ('within', 0)):
-            with self.subTest(predicate=predicate):
-                with self.assertWarns(LinrefDeprecationWarning):
-                    result = road.lr.clip(self.polygon, predicate=predicate)
-                self.assertEqual(len(result), expected)
-
-    def test_clip_invalid_predicate(self):
-        """Predicate without a keep_boundary equivalent raises ValueError."""
-        with self.assertRaises(ValueError):
-            self.roads.lr.clip(self.polygon, predicate='intersects')
+        """Passing the deprecated predicate parameter raises a warning."""
+        with self.assertWarns(LinrefDeprecationWarning):
+            self.roads.lr.clip(self.polygon, predicate='within')
 
     def test_clip_buffer_mask(self):
         """Segments cut by a buffered mask are classified correctly (#42)."""

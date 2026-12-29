@@ -18,7 +18,7 @@ All notable changes to this project will be documented in this file.
 * The `is_grouped`, `is_linear`, `is_point`, `is_located`, `is_spatial`, `is_spatial_m`, and `is_chained` accessor properties now use these validators, so they report `False` when a configured column is present but invalid (e.g., a text-typed measure column or a geometry column containing non-geometry values) rather than only checking that the column exists.
 * **Behavior change:** accessor methods which require particular LRS components (22 methods, including `dissolve`, `resegment`, `project`, `generate_intersections`, and `cut_from`) are now guarded by these validators and raise `LRSConfigurationError`, with a message naming the method and the failed requirement, instead of a generic `ValueError`. `LRSConfigurationError` does not subclass `ValueError`, so code catching `ValueError` from these methods should catch `LRSConfigurationError` (or `LinrefError`) instead.
 * Added a `keep_boundary` parameter to `DataFrame.lr.clip()`, a Boolean which sets whether segments running along the mask boundary are classified as inside the mask.
-* **Behavior change:** deprecated the `predicate` parameter of `DataFrame.lr.clip()` in favor of `keep_boundary`. `predicate='covered_by'` is converted to `keep_boundary=True` (the default) and `predicate='within'` to `keep_boundary=False`, with a `LinrefDeprecationWarning`. Other predicates now raise a `ValueError`, and passing a predicate by position raises a `TypeError`.
+* **Behavior change:** deprecated the `predicate` parameter of `DataFrame.lr.clip()` in favor of `keep_boundary`. Passing `predicate` now has no effect other than raising a `LinrefDeprecationWarning`.
 
 **Bug Fixes:**
 

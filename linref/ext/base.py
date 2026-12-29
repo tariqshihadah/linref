@@ -2860,10 +2860,8 @@ class LRS_Accessor(object):
             Whether to cut new geometries for the split events from the
             original M-enabled geometries. When True, the result is a
             GeoDataFrame with valid geometries for each segment.
-        predicate : {'covered_by', 'within'}, optional
-            Deprecated since 1.1.0, use `keep_boundary` instead. When given,
-            'covered_by' sets `keep_boundary` to True and 'within' sets it to
-            False.
+        predicate : str, optional
+            Deprecated since 1.1.0 and ignored. Use `keep_boundary` instead.
 
         Returns
         -------
@@ -2878,17 +2876,11 @@ class LRS_Accessor(object):
                 "Must be 'inside' or 'outside'."
             )
 
-        # Convert deprecated predicate parameter to keep_boundary
+        # Warn about deprecated predicate parameter
         if predicate is not None:
-            if predicate not in ('covered_by', 'within'):
-                raise ValueError(
-                    f"Invalid value for `predicate`: '{predicate}'. "
-                    "Must be 'covered_by' or 'within'."
-                )
-            keep_boundary = predicate == 'covered_by'
             warnings.warn(
-                "The `predicate` parameter of `clip` is deprecated since "
-                f"linref 1.1.0. Use `keep_boundary={keep_boundary}` instead.",
+                "The `predicate` parameter of `clip` is deprecated since linref "
+                "1.1.0 and is ignored. Use `keep_boundary` instead.",
                 LinrefDeprecationWarning,
                 stacklevel=3,
             )
@@ -2934,8 +2926,8 @@ class LRS_Accessor(object):
         )
         mask_test = shapely.covered_by(midpoints, filter_geom)
 
-        # Classify segments along the boundary by `keep_boundary` instead,
-        # since their midpoints may round to either side of it
+        # Classify segments along the boundary by `keep_boundary`, since their
+        # midpoints may round to either side of it
         on_boundary = shapely.covered_by(
             np.asarray(result[self.geom_col].values),
             shapely.boundary(filter_geom),
